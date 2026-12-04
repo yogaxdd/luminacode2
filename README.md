@@ -1,15 +1,15 @@
-# LuminaCode v2.4.12.2026
+# LuminaCode v2.5.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.4.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.4.12+2026` karena Cargo (semver) menolak
-`2.4.12.2026` (empat komponen) — build metadata `+2026` adalah cara
+**Versi tampil: `2.5.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.5.12+2026` karena Cargo (semver) menolak
+`2.5.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
-welcome page, About) yang tampil tetap `2.4.12.2026` persis seperti
+welcome page, About) yang tampil tetap `2.5.12.2026` persis seperti
 yang diminta.
 
 **Referensi tampilan: [vscode.dev](https://vscode.dev)** (VS Code for the
@@ -53,12 +53,43 @@ ringan (lihat "Yang sengaja tidak ada" di bawah).
 | Extensions panel: ada kolom Search (filter built-in) | ✅ |
 | Buka file via dialog native (Ctrl+O) — Rust `pick_file` baru | ✅ |
 
+## Changelog v2.5.12.2026 (yang BENAR-BENAR jadi — semua diverifikasi kodenya)
+
+| Fitur | Status |
+|---|---|
+| **IntelliSense (BARU, prioritas utama)**: autocomplete pintar di Monaco — snippet + API umum per bahasa (JS/TS: console/document/fetch/Array/String; Python: print/len/range/open; Rust: println!/vec!/match; HTML/CSS/Java/Go/C/C++/shell/PowerShell) + kata dari SEMUA file terbuka (`wordBasedSuggestions: allDocuments`) + tampilan parameter fungsi saat manggil fungsi (signature help: console.log, fetch, setTimeout, JSON.parse, print, len, range, open, …). Sepenuhnya provider Monaco di frontend — **tanpa language server terpisah, tanpa proses/RAM tambahan** | ✅ |
+| **Toggle IntelliSense di Settings (ON default, tersimpan lokal)**: OFF = provider di-dispose + `quickSuggestions`/`wordBasedSuggestions` dimatikan — beban benar-benar nol, bukan cuma saran disembunyikan | ✅ |
+| **Ctrl+S terverifikasi**: menulis ke disk via command Rust `write_text_file` (bukan cuma `dirty=false`) — dipanggil dari 3 jalur (document keydown, `editor.addCommand` Monaco, menu File > Save), dot dirty hilang + status bar flash "Tersimpan"/"Gagal simpan". **Ctrl+Shift+S = Save All** (baru, tanpa konflik shortcut lain) | ✅ |
+| **Ikon file berwarna per ekstensi di SEMUA tempat nama file tampil**: tab editor, split tab, breadcrumbs (file terakhir berikon), hasil Search (kepala file), Recent di Welcome, daftar SCM Changes, judul File History — sistem ikon SVG yang sama seperti Explorer v2.4 (tanpa emoji) | ✅ |
+| **Find & Replace di editor**: Ctrl+F = find widget bawaan Monaco, Ctrl+H = Find/Replace bawaan Monaco (juga di menu Edit + Command Palette) | ✅ |
+| **Zoom font editor**: Ctrl+= / Ctrl+- / Ctrl+0 reset (8–30, tersimpan, berlaku kiri + kanan) + menu View + Command Palette | ✅ |
+| **Tema baru full UI**: One Dark Pro (#282C34, aksen #528BFF), Solarized Dark (#002B36, aksen #268BD2), Light+ (terang, tema `vs` Monaco) — total 6 tema; semua komponen ikut berubah termasuk Monaco theme + terminal. Picker di Settings + Command Palette + menu View | ✅ |
+| **Git per file**: Stage (+) / Unstage (−) / Discard (×, pakai confirm) per file, seksi "Staged Changes" vs "Changes" + Stage All; **diff sederhana** (klik nama file → modal diff hijau/merah, klik baris hijau = lompat ke baris itu). Command Rust baru: `git_stage_file`, `git_unstage_file`, `git_discard_file`, `git_diff_file` (path divalidasi relatif-di-dalam-repo). Commit menghormati staged: kalau ada yang di-stage, commit hanya yang staged; kalau tidak ada, stage semua dulu seperti sebelumnya | ✅ |
+| **Terminal**: tombol **+ New** (Ctrl+Shift+`) dan **Kill** — New = matikan sesi lama + buka sesi baru; pilihan shell **PowerShell / cmd** (dropdown, tersimpan, `term_start` terima argumen `shell` whitelist) | ✅ |
+| **Go to Symbol (Ctrl+Shift+O)**: modal daftar simbol dari Outline file aktif, filter sambil ketik, Enter/klik = lompat ke baris | ✅ |
+| **Breadcrumbs bisa diklik**: klik folder = expand folder itu di Explorer; file terakhir berikon | ✅ |
+| **Command Palette diperluas** (35+ perintah): tema, toggle word wrap/minimap, zoom, new/kill terminal, toggle sidebar/panel/AI, save all, close all, go to symbol, zen mode, keyboard shortcuts, toggle auto-save & IntelliSense, welcome page | ✅ |
+| **Keyboard Shortcuts (Ctrl+K Ctrl+S)**: modal daftar semua shortcut, juga dari menu Help + kartu Welcome | ✅ |
+| **Auto Save**: toggle di Settings (tersimpan lokal) — simpan otomatis 1 detik setelah berhenti mengetik; indikator "AutoSave" di status bar + flash "AutoSave: tersimpan" | ✅ |
+| **Recent folders di Welcome**: tersimpan di localStorage (maks 5), berikon folder, klik = buka lagi | ✅ |
+| **Zen Mode (Ctrl+K Z)**: sembunyikan sidebar + Activity Bar + panel bawah + panel AI; toggle lagi untuk kembali | ✅ |
+| **Status bar Problems**: jumlah Error/Warning file aktif dari marker Monaco (bukan lagi "0 Problems" statis); klik = buka panel Problems dengan daftar + lompat ke baris | ✅ |
+| **Tab "Welcome" yang bisa ditutup**: tab Welcome di tab bar dengan tombol × (tersimpan di localStorage); buka lagi via File > Welcome Page / Command Palette | ✅ |
+| **Format Document per bahasa**: formatter BAWAAN Monaco (Shift+Alt+F + menu Edit + palette) — JS/TS/JSON/CSS/HTML via language service Monaco, bukan formatter buatan sendiri | ✅ |
+| **marked.js + xterm.js di-bundle LOKAL** (`src/vendor/`, total ~328 KB): Markdown Preview + terminal tidak lagi butuh internet; CDN jsDelivr hanya fallback kalau file lokal gagal. **Monaco tetap CDN** (bundling ~5 MB, berisiko + bikin exe membengkak — lihat v2.6) | ✅ |
+| **Ringan dijaga**: exe v2.4 12,97 MB → v2.5 diperkirakan ~13,3 MB (+vendor 328 KB, tanpa dependensi Rust baru). IntelliSense OFF = nol beban. Tanpa Electron, tanpa language server, tanpa proses baru | ✅ |
+
+### Scope v2.6 (sengaja TIDAK masuk v2.5 — dicatat jujur, bukan diklaim jadi)
+- **Custom title bar** ala VS Code (`decorations: false` + title bar sendiri): berisiko merusak drag jendela + tombol minimize/maximize/close di Windows; butuh pengujian Windows asli — skip di v2.5, title bar native tetap dipakai.
+- **Monaco offline/bundled**: bundling Monaco (~5 MB) bikin exe membengkak jauh dari janji ringan; tetap CDN di v2.5.
+- **Language server full** (IntelliSense kelas VS Code asli): butuh proses server per bahasa = RAM membengkak — bertentangan dengan janji ringan. IntelliSense v2.5 (provider Monaco) adalah batas yang disengaja.
+
 ### Yang sengaja tidak ada (demi ringan)
 - Extension Marketplace VS Code (butuh extension host + Node) — hanya built-in.
 - Akun / sinkronisasi Settings (Accounts panel hanya placeholder).
 - Tab `Ports` hanya placeholder ("No forwarded ports."); tidak ada `Debug Console` — terminal PowerShell tetap penuh.
-- Title bar native OS tetap dipakai (bukan title bar custom) — menu bar di dalam app meniru layout VS Code.
-- Monaco, marked.js, xterm.js tetap dari CDN (butuh internet saat pertama pakai).
+- Title bar native OS tetap dipakai (bukan title bar custom) — menu bar di dalam app meniru layout VS Code. Custom title bar masuk scope v2.6 (butuh tes Windows asli).
+- Monaco tetap dari CDN (butuh internet saat pertama buka file) — marked.js + xterm.js SUDAH lokal sejak v2.5.
 
 | Fitur | Status |
 |---|---|
@@ -107,10 +138,13 @@ ringan (lihat "Yang sengaja tidak ada" di bawah).
 
 ```
 Windows (LuminaCode.exe, Tauri 2)
-├── src/index.html + styles.css + main.js   — UI VS Code Dark+, Monaco (CDN)
+├── src/index.html + styles.css + main.js   — UI VS Code, Monaco (CDN)
+├── src/vendor/marked.min.js + xterm.js/css — Markdown + terminal, BUNDLED LOKAL (v2.5)
 ├── src-tauri/src/main.rs                    — Rust: fs (list_dir/read/write),
 │                                              dialog pilih folder,
-│                                              client 9router (reqwest, rustls)
+│                                              client 9router (reqwest, rustls),
+│                                              git per file (stage/unstage/discard/diff),
+│                                              terminal PTY (powershell/cmd)
 └── src-tauri/tauri.conf.json                — productName "LuminaCode"
 ```
 
@@ -157,7 +191,7 @@ sebagai artifact `LuminaCode-windows-portable`. Tidak ada `.msi` di v0.1.
 
 ```powershell
 git add .
-git commit -m "LuminaCode v2.4.12.2026 — ..."
+git commit -m "LuminaCode v2.5.12.2026 — ..."
 git push origin main
 # Buka tab Actions di repo → run "Build Windows Portable" → download
 # artifact LuminaCode-windows-portable (ZIP) → ekstrak → jalankan LuminaCode.exe
@@ -180,8 +214,9 @@ laptop kehabisan RAM sampai crash. Karena itu desainnya dijaga hemat:
   on-demand oleh Monaco CDN saat file bahasa itu dibuka, bukan semuanya
   sekaligus. Tidak ada bundel JS berat: frontend cuma 3 file
   (`index.html` + `styles.css` + `main.js`, tanpa framework, tanpa Vite).
-- **marked.js lazy-load.** Library Markdown Preview baru di-download
-  saat panel Preview pertama kali dibuka, bukan saat app start.
+- **marked.js + xterm.js lokal (v2.5).** Sejak v2.5 keduanya di-bundle di
+  `src/vendor/` (~328 KB) — Markdown Preview dan terminal tidak butuh
+  internet lagi. Monaco masih CDN (bundling ~5 MB ditolak demi size).
 - **Batasan anti-bocor (ditegakkan di kode, bukan sekadar niat):**
 
   | Yang dibatasi | Batas |
@@ -223,27 +258,32 @@ Laporkan angkanya — baru setelah itu klaim RAM-nya sah.
 - Klik branch → muncul daftar branch lokal + status (file berubah, ahead/behind).
 - Klik branch lain → checkout (tab yang belum disimpan ditanya dulu, lalu semua tab di-reload dari disk).
 - Branch dibaca langsung dari `.git/HEAD`; status/ahead/behind memakai CLI `git` kalau ter-install di Windows. Kalau `git` tidak ada, branch tetap tampil, status/checkout memberi pesan jelas.
+- v2.5: klik nama file di Changes = lihat diff (hijau/merah, klik baris hijau = lompat ke baris itu); tombol `+` = stage, `−` = unstage, `×` = discard (pakai confirm). Commit memakai yang sudah di-stage kalau ada; kalau tidak ada yang di-stage, semua perubahan di-stage dulu.
 
 ## Yang belum terverifikasi
 
 - Build Windows v1.0, v1.1, v1.2 **sudah sukses** di GH Actions
-  (exe 11,5 MB, ZIP ~3,96 MB). Build **v2.4.12.2026 masih menunggu**
-  run Actions terbaru — termasuk dependensi baru `regex` (crate ringan,
-  tanpa system library tambahan) dan dua command baru (`create_dir`,
-  `pick_file`).
-- Yang sudah terverifikasi di sandbox Linux ini (4 Des): `cargo metadata`
-  menerima versi `2.4.12+2026`; `src-tauri/src/main.rs` lolos
-  `cargo fmt --check`; `src/main.js` lolos `node --check`; semua ID
-  yang dipakai JS ada di HTML; semua `invoke` punya command Rust
-  terdaftar; nol emoji di `src/`. `cargo check` di Linux tetap gagal di
-  `gdk-sys` (bukan error kode — sandbox Linux tidak punya GTK untuk
+  (exe 11,5 MB, ZIP ~3,96 MB). Build **v2.4.12.2026 sudah sukses**
+  (run 47367484456, exe 12,97 MB, ZIP 4,5 MB). Build **v2.5.12.2026
+  masih menunggu** run Actions terbaru — tanpa dependensi Rust baru
+  (hanya 4 command git + argumen `shell` di `term_start`), jadi risiko
+  gagal build rendah; vendor JS lokal (~328 KB) ikut ter-embed di exe.
+- Yang sudah terverifikasi di sandbox Linux ini (4–5 Des): `node --check`
+  `src/main.js` lolos; semua ID yang dipakai JS ada di HTML (kecuali
+  `btn-stage-all` yang dibuat dinamis di JS — memang begitu); semua
+  `invoke` punya command Rust terdaftar; nol emoji di `src/` (yang ada
+  hanya glyph geometris lama `● ▸ ▾` untuk dot dirty + chevron, sudah
+  ada sejak v1); versi tampil `2.5.12.2026` konsisten di app +
+  `2.5.12+2026` di Cargo/tauri.conf. `cargo check` di Linux tetap gagal
+  di `gdk-sys` (bukan error kode — sandbox Linux tidak punya GTK untuk
   build Tauri Linux; build Windows tidak butuh library itu).
 - Koneksi AI ke 9router asli **belum dites** dari app ini (baru pola yang
   sama seperti versi iPad). Tes dengan tombol **Tes Koneksi** di Settings
   setelah install.
-- Monaco butuh internet saat pertama buka (CDN jsDelivr) — belum ada
-  Monaco offline/bundled.
-- Menjalankan exe, dialog folder/file native, terminal PowerShell
-  interaktif, git branch/checkout, dan **angka RAM asli** tetap harus
-  dites di Windows 11 asli (laptop Yoga) — target idle 100–180 MB
-  masih perkiraan.
+- Monaco butuh internet saat pertama buka file (CDN jsDelivr) — belum ada
+  Monaco offline/bundled (scope v2.6).
+- Menjalankan exe, dialog folder/file native, terminal PowerShell/cmd
+  interaktif, git stage/diff, IntelliSense, dan **angka RAM asli** tetap
+  harus dites di Windows 11 asli (laptop Yoga) — target idle 100–180 MB
+  masih perkiraan; IntelliSense v2.5 diperkirakan menambah <5 MB RAM
+  (provider statis di dalam WebView2, tanpa proses baru).

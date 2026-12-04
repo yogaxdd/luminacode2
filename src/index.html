@@ -123,10 +123,13 @@
           <div id="set-test-result"></div>
           <h3>Editor</h3>
           <label>Color Theme</label>
-          <select id="set-theme"><option value="dark-modern" selected>Dark Modern (Default — vscode.dev)</option><option value="dark-plus">Dark+ (Default Dark+)</option><option value="monokai">Monokai</option></select>
+          <select id="set-theme"><option value="dark-modern" selected>Dark Modern (Default — vscode.dev)</option><option value="dark-plus">Dark+ (Default Dark+)</option><option value="monokai">Monokai</option><option value="one-dark-pro">One Dark Pro</option><option value="solarized-dark">Solarized Dark</option><option value="light-plus">Light+ (Terang)</option></select>
           <div class="hint">Mengganti tema mengubah SELURUH interface: sidebar, Activity Bar, panel AI, status bar, tab, breadcrumbs, panel bawah, Command Palette, Settings, dan editor.</div>
           <label class="chk"><input type="checkbox" id="set-wordwrap" checked> Word Wrap</label>
           <label class="chk"><input type="checkbox" id="set-minimap" checked> Minimap</label>
+          <label class="chk"><input type="checkbox" id="set-autosave"> Auto Save (simpan otomatis 1 detik setelah berhenti mengetik)</label>
+          <label class="chk"><input type="checkbox" id="set-intellisense" checked> IntelliSense (autocomplete pintar dari kata di file + snippet + API umum)</label>
+          <div class="hint">IntelliSense jalan sepenuhnya di dalam Monaco — tanpa language server terpisah, jadi tetap ringan. Matikan kalau mau editor paling hemat RAM.</div>
           <label>Ukuran font</label>
           <select id="set-fontsize"><option>12</option><option selected>14</option><option>16</option><option>18</option></select>
           <button id="btn-save-settings">Simpan Settings</button>
@@ -142,8 +145,9 @@
       <div id="editor-wrap">
         <div id="editor"></div>
         <div id="editor-empty">
+          <button id="btn-welcome-close" class="welcome-close" title="Tutup Welcome">×</button>
           <h2>LuminaCode</h2>
-          <div class="welcome-ver">Version <span id="welcome-version">2.4.12.2026</span> — Editing evolved, super ringan (Tauri + Rust)</div>
+          <div class="welcome-ver">Version <span id="welcome-version">2.5.12.2026</span> — Editing evolved, super ringan (Tauri + Rust)</div>
           <div class="welcome-cols"><div class="welcome-col">
           <div class="welcome-section">
             <h3>Start</h3>
@@ -166,6 +170,7 @@
             <h3>Walkthroughs</h3>
             <div class="welcome-card"><b>Get Started with LuminaCode</b><p>Buka folder, ketik, dan tanya AI di panel kanan — panduan singkat.</p><button class="welcome-row" id="w-walk-start"><span>Mulai</span></button></div>
             <div class="welcome-card"><b>Keyboard Shortcuts</b><p>Ctrl+Shift+P semua perintah, Ctrl+K Ctrl+T ganti tema, Ctrl+K Ctrl+O buka folder.</p><button class="welcome-row" id="w-walk-keys"><span>Lihat perintah</span></button></div>
+            <div class="welcome-card"><b>Yang baru di 2.5.12.2026</b><p>IntelliSense (toggle di Settings), Find &amp; Replace Ctrl+F/Ctrl+H, tema One Dark Pro / Solarized Dark / Light+, Git stage &amp; diff per file, terminal New/Kill + pilih shell, Go to Symbol, Zen Mode, Auto Save, Recent folders, zoom font, marked.js + xterm.js lokal.</p><button class="welcome-row" id="w-walk-whatsnew"><span>Lihat semua perintah</span></button></div>
           </div>
           </div></div>
         </div>
@@ -213,7 +218,9 @@
       <button class="ptab active" data-ptab="terminal">Terminal</button>
       <button class="ptab" data-ptab="ports">Ports</button>
       <span class="spacer"></span>
-      <span id="term-shell-label">PowerShell</span>
+      <select id="term-shell" title="Pilih shell terminal"><option value="powershell" selected>PowerShell</option><option value="cmd">cmd</option></select>
+      <button id="btn-term-new" class="mini-btn" title="New Terminal (Ctrl+Shift+`)">+ New</button>
+      <button id="btn-term-kill" class="mini-btn" title="Kill Terminal">Kill</button>
       <button id="btn-term-restart" class="mini-btn" title="Restart terminal">Restart</button>
       <button id="btn-term-clear" class="mini-btn" title="Bersihkan terminal">Clear</button>
       <button id="btn-term-close" class="mini-btn" title="Tutup panel">x</button>
@@ -229,6 +236,7 @@
     <span id="st-remote" title="LuminaCode — local">&gt;&lt;</span>
     <button id="st-branch" title="Klik untuk ganti branch"><svg class="inline-svg" viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5 5.3v5.4M6.6 3.9c2.2 0 3.3.9 3.3 2.1 0 1.1-1 1.6-2.3 1.8" fill="none" stroke="currentColor" stroke-width="1.3"/></svg><span id="st-branch-text">main</span></button>
     <span id="st-errors" title="Problems">0 Problems</span>
+    <span id="st-save-msg" title="Status simpan"></span>
     <span class="spacer"></span>
     <span id="st-model">Model: GPT 6 Sol</span>
     <span id="st-words"></span>
@@ -275,6 +283,35 @@
     <div class="modal-title">Go to Line <span id="goto-range"></span></div>
     <input id="goto-input" type="number" min="1" placeholder="Nomor baris..." spellcheck="false">
     <div class="row"><button id="btn-goto-go">Go</button><button id="btn-goto-cancel">Batal</button></div>
+  </div>
+</div>
+
+<!-- Go to Symbol -->
+<div id="symbol-modal" class="overlay hidden">
+  <div class="palette-box">
+    <div class="modal-title">Go to Symbol — <span id="symbol-filename"></span></div>
+    <input id="symbol-input" placeholder="Ketik nama simbol..." spellcheck="false">
+    <div id="symbol-list"></div>
+    <div class="row" style="padding:0 10px 10px"><button id="btn-symbol-close">Tutup</button></div>
+  </div>
+</div>
+
+<!-- Git Diff -->
+<div id="diff-modal" class="overlay hidden">
+  <div class="palette-box" style="width:760px">
+    <div class="modal-title">Diff — <span id="diff-filename"></span></div>
+    <div class="hint" style="padding:0 10px 6px">Hijau = baris ditambah, merah = baris dihapus. Klik baris hijau untuk lompat ke baris itu di editor.</div>
+    <div id="diff-body"></div>
+    <div class="row" style="padding:0 10px 10px"><button id="btn-diff-close">Tutup</button></div>
+  </div>
+</div>
+
+<!-- Keyboard Shortcuts -->
+<div id="shortcuts-modal" class="overlay hidden">
+  <div class="palette-box" style="width:640px">
+    <div class="modal-title">Keyboard Shortcuts — LuminaCode <span id="shortcuts-version">2.5.12.2026</span></div>
+    <div id="shortcuts-list"></div>
+    <div class="row" style="padding:0 10px 10px"><button id="btn-shortcuts-close">Tutup</button></div>
   </div>
 </div>
 

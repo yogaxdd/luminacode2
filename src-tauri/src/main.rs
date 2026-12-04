@@ -262,7 +262,7 @@ fn term_kill_locked(slot: &mut Option<TermSession>) {
 }
 
 #[tauri::command]
-fn term_start(app: tauri::AppHandle, cwd: Option<String>) -> Result<String, String> {
+fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>) -> Result<String, String> {
     {
         let mut slot = term_state()
             .lock()
@@ -278,11 +278,17 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>) -> Result<String, Stri
             pixel_height: 0,
         })
         .map_err(|e| format!("Gagal buka PTY: {e}"))?;
+    // v2.5: pilihan shell — PowerShell (default) atau cmd. Nama shell
+    // divalidasi whitelist, bukan string bebas (cegah injeksi perintah).
+    let shell_name = shell.as_deref().unwrap_or("powershell").trim().to_lowercase();
     #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = CommandBuilder::new("powershell.exe");
-        c.arg("-NoLogo");
-        c
+    let mut cmd = match shell_name.as_str() {
+        "cmd" => CommandBuilder::new("cmd.exe"),
+        _ => {
+            let mut c = CommandBuilder::new("powershell.exe");
+            c.arg("-NoLogo");
+            c
+        }
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = CommandBuilder::new("sh");
@@ -331,7 +337,10 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>) -> Result<String, Stri
             child,
         });
     }
-    Ok("Terminal PowerShell dimulai.".to_string())
+    Ok(format!(
+        "Terminal {} dimulai.",
+        if shell_name == "cmd" { "cmd" } else { "PowerShell" }
+    ))
 }
 
 #[tauri::command]
@@ -678,6 +687,10 @@ struct GitInfo {
     changed: Vec<String>,
     /// Huruf status per file di `changed` (sejajar indeks): M/A/D/R/U.
     changed_status: Vec<String>,
+    /// v2.5: sejajar `changed` — true kalau file sudah di-stage (kolom X
+    /// porcelain bukan spasi dan bukan '?'). Dipakai SCM untuk memisahkan
+    /// "Staged Changes" vs "Changes" dan tombol stage/unstage per file.
+    changed_staged: Vec<bool>,
     ahead: Option<u32>,
     behind: Option<u32>,
     git_available: bool,
@@ -697,6 +710,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
                 branches: vec![],
                 changed: vec![],
                 changed_status: vec![],
+                changed_staged: vec![],
                 ahead: None,
                 behind: None,
                 git_available: false,
@@ -712,6 +726,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
     // Status via CLI git (opsional — gagal = list kosong, bukan error).
     let mut changed: Vec<String> = Vec::new();
     let mut changed_status: Vec<String> = Vec::new();
+    let mut changed_staged: Vec<bool> = Vec::new();
     let mut git_available = false;
     if let Some(out) = run_git(rootp, &["status", "--porcelain=v1"]) {
         git_available = true;
@@ -720,6 +735,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
                 continue;
             }
             let xy = &line[..2];
+            let staged = xy.as_bytes()[0] != b' ' && xy.as_bytes()[0] != b'?';
             let st = if xy.contains('?') {
                 "U"
             } else if xy.contains('A') {
@@ -737,6 +753,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
             }
             changed.push(path);
             changed_status.push(st.to_string());
+            changed_staged.push(staged);
             if changed.len() >= 50 {
                 break;
             }
@@ -767,6 +784,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
         branches,
         changed,
         changed_status,
+        changed_staged,
         ahead,
         behind,
         git_available,
@@ -853,7 +871,10 @@ fn git_log(root: String) -> Result<Vec<GitLogEntry>, String> {
     Ok(entries)
 }
 
-/// Commit dari panel Source Control: stage semua perubahan lalu commit.
+/// Commit dari panel Source Control.
+/// v2.5: kalau ada perubahan yang sudah di-stage (tombol + di SCM),
+/// commit HANYA yang staged — hormati stage/unstage per file.
+/// Kalau tidak ada yang di-stage, stage semua dulu (perilaku lama).
 /// Pesan wajib diisi; nama tidak dipakai untuk perintah shell (argumen
 /// terpisah, bukan string shell) sehingga aman dari injeksi.
 #[tauri::command]
@@ -866,16 +887,25 @@ fn git_commit(root: String, message: String) -> Result<String, String> {
     if resolve_git_dir(rootp).is_none() {
         return Err("Folder ini bukan repo git (tidak ada .git).".into());
     }
-    let add = std::process::Command::new("git")
-        .args(["add", "-A"])
+    // `git diff --cached --quiet` exit 0 = tidak ada staged, 1 = ada staged.
+    let has_staged = std::process::Command::new("git")
+        .args(["diff", "--cached", "--quiet"])
         .current_dir(rootp)
         .output()
-        .map_err(|e| format!("git tidak ditemukan / gagal dijalankan: {e}"))?;
-    if !add.status.success() {
-        return Err(format!(
-            "git add gagal: {}",
-            String::from_utf8_lossy(&add.stderr).trim()
-        ));
+        .map(|o| !o.status.success())
+        .unwrap_or(false);
+    if !has_staged {
+        let add = std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(rootp)
+            .output()
+            .map_err(|e| format!("git tidak ditemukan / gagal dijalankan: {e}"))?;
+        if !add.status.success() {
+            return Err(format!(
+                "git add gagal: {}",
+                String::from_utf8_lossy(&add.stderr).trim()
+            ));
+        }
     }
     let out = std::process::Command::new("git")
         .args(["commit", "-m", msg])
@@ -888,6 +918,133 @@ fn git_commit(root: String, message: String) -> Result<String, String> {
         return Err(format!("git commit gagal: {}", text.trim()));
     }
     Ok(text.trim().to_string())
+}
+
+/// v2.5: stage / unstage / discard / diff per file.
+/// Path HARUS relatif terhadap root repo (tanpa `..`, tanpa absolut,
+/// tanpa awalan `-`) — dicegah traversal keluar repo. Argumen dilewatkan
+/// terpisah ke `git` (bukan string shell) sehingga aman dari injeksi.
+fn validate_repo_rel_path(root: &Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    let rel = rel.trim().replace('\\', "/");
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('-')
+        || rel.split('/').any(|seg| seg == ".." || seg == "." || seg.is_empty())
+    {
+        return Err(format!("Path file tidak valid: {rel}"));
+    }
+    let full = root.join(&rel);
+    // Canonicalize: file harus benar-benar ada di bawah root.
+    let canon_root = root
+        .canonicalize()
+        .map_err(|_| "Root repo tidak ditemukan.".to_string())?;
+    // Untuk discard file terhapus, file mungkin tidak ada — cek parent-nya.
+    let probe = if full.exists() {
+        full.canonicalize().map_err(|_| format!("File tidak ditemukan: {rel}"))?
+    } else {
+        match full.parent().map(|p| p.canonicalize()) {
+            Some(Ok(p)) => p,
+            _ => return Err(format!("File tidak ditemukan: {rel}")),
+        }
+    };
+    if !probe.starts_with(&canon_root) {
+        return Err(format!("Path di luar repo: {rel}"));
+    }
+    Ok(full)
+}
+
+fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("git tidak ditemukan / gagal dijalankan: {e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return Err(format!("git gagal: {}", text.trim()));
+    }
+    Ok(text.trim().to_string())
+}
+
+/// git add -- <file> (stage satu file).
+#[tauri::command]
+fn git_stage_file(root: String, file: String) -> Result<String, String> {
+    let rootp = Path::new(&root);
+    if resolve_git_dir(rootp).is_none() {
+        return Err("Folder ini bukan repo git (tidak ada .git).".into());
+    }
+    let full = validate_repo_rel_path(rootp, &file)?;
+    let rel = full
+        .strip_prefix(rootp)
+        .unwrap_or(&full)
+        .to_string_lossy()
+        .to_string();
+    run_git_checked(rootp, &["add", "--", &rel])
+}
+
+/// git restore --staged -- <file> (unstage satu file).
+#[tauri::command]
+fn git_unstage_file(root: String, file: String) -> Result<String, String> {
+    let rootp = Path::new(&root);
+    if resolve_git_dir(rootp).is_none() {
+        return Err("Folder ini bukan repo git (tidak ada .git).".into());
+    }
+    let full = validate_repo_rel_path(rootp, &file)?;
+    let rel = full
+        .strip_prefix(rootp)
+        .unwrap_or(&full)
+        .to_string_lossy()
+        .to_string();
+    run_git_checked(rootp, &["restore", "--staged", "--", &rel])
+}
+
+/// git restore -- <file> (buang perubahan kerja satu file, kembalikan ke HEAD).
+/// File untracked dihapus dari disk (git clean -f -- <file>) — konfirmasi
+/// sudah ditangani frontend sebelum memanggil ini.
+#[tauri::command]
+fn git_discard_file(root: String, file: String) -> Result<String, String> {
+    let rootp = Path::new(&root);
+    if resolve_git_dir(rootp).is_none() {
+        return Err("Folder ini bukan repo git (tidak ada .git).".into());
+    }
+    let full = validate_repo_rel_path(rootp, &file)?;
+    let rel = full
+        .strip_prefix(rootp)
+        .unwrap_or(&full)
+        .to_string_lossy()
+        .to_string();
+    let is_tracked = run_git(rootp, &["ls-files", "--error-unmatch", "--", &rel]).is_some();
+    if is_tracked {
+        run_git_checked(rootp, &["restore", "--", &rel])
+    } else {
+        run_git_checked(rootp, &["clean", "-f", "--", &rel])
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct GitDiff {
+    staged: String,
+    unstaged: String,
+}
+
+/// git diff -- <file> (unstaged) + git diff --cached -- <file> (staged).
+/// File untracked: kedua string kosong — frontend menampilkan catatan.
+#[tauri::command]
+fn git_diff_file(root: String, file: String) -> Result<GitDiff, String> {
+    let rootp = Path::new(&root);
+    if resolve_git_dir(rootp).is_none() {
+        return Err("Folder ini bukan repo git (tidak ada .git).".into());
+    }
+    let full = validate_repo_rel_path(rootp, &file)?;
+    let rel = full
+        .strip_prefix(rootp)
+        .unwrap_or(&full)
+        .to_string_lossy()
+        .to_string();
+    let unstaged = run_git(rootp, &["diff", "--", &rel]).unwrap_or_default();
+    let staged = run_git(rootp, &["diff", "--cached", "--", &rel]).unwrap_or_default();
+    Ok(GitDiff { staged, unstaged })
 }
 
 fn main() {
@@ -911,7 +1068,11 @@ fn main() {
             search_in_files,
             get_git_branch,
             git_info,
-            checkout_branch
+            checkout_branch,
+            git_stage_file,
+            git_unstage_file,
+            git_discard_file,
+            git_diff_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
