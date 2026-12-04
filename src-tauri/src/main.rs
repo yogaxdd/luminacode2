@@ -91,7 +91,7 @@ fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
 // Non-streaming dulu di v0.1.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ChatMessage {
     role: String,
     content: String,
