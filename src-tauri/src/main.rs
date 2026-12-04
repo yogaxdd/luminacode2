@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Serialize)]
