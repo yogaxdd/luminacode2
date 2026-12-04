@@ -1,9 +1,23 @@
-# LuminaCode v1.1
+# LuminaCode v2.4.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
+
+**Versi tampil: `2.4.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.4.12+2026` karena Cargo (semver) menolak
+`2.4.12.2026` (empat komponen) — build metadata `+2026` adalah cara
+semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
+welcome page, About) yang tampil tetap `2.4.12.2026` persis seperti
+yang diminta.
+
+**Referensi tampilan: [vscode.dev](https://vscode.dev)** (VS Code for the
+Web) — tema defaultnya **Dark Modern** — plus source
+`microsoft/vscode` (commit `7362e1a`, clone shallow) sebagai referensi
+warna/ukuran/ikon. VS Code dipakai sebagai **referensi UI saja**
+(layout, ukuran, warna hex, ikon Codicon, tipografi, spacing, label) —
+bukan copy-paste kode VS Code (lisensi + berat).
 
 **Bukan** port literal codebase VS Code (itu Electron + jutaan baris kode,
 tidak realistis di-port 1:1 ke Rust). Ini clone dari nol: tampilan VS Code,
@@ -16,7 +30,35 @@ Jangan campur file ke repo itu.
 > 26 Feb 2026, isinya binary VS Code tanpa branding MS). Repo itu
 > **jangan ditimpa** — proyek ini memakai repo baru **luminacode2**.
 
-## Fitur v1.1 (revisi besar — UI mirip persis VS Code, tetap ringan)
+## Fitur v2.4.12.2026 (audit teliti vs vscode.dev + tema Monokai)
+
+Standar kelulusan: buka LuminaCode dan vscode.dev berdampingan, tampilan
+harus sulit dibedakan — selain fitur yang memang sengaja dipangkas demi
+ringan (lihat "Yang sengaja tidak ada" di bawah).
+
+| Fitur | Status |
+|---|---|
+| **Tema default = Dark Modern (vscode.dev)**: editor #1F1F1F, sidebar/Activity Bar/title bar/status bar #181818, aksen #0078D4, tombol #0078D4, input #313131 | ✅ |
+| **Sistem tema full UI (bisa ditambah tema baru)**: Dark Modern, Dark+ (#1E1E1E / status bar biru #007ACC), Monokai (editor #272822, sidebar #1E1F1C, status bar #414339, token comment #75715E / string #E6DB74 / keyword #F92672 / number #AE81FF / function #A6E22E / type #66D9EF). Ganti tema mengubah SEMUA: sidebar, Activity Bar, panel AI kanan, status bar, tab editor, breadcrumbs, panel bawah, Command Palette, Settings, editor, terminal | ✅ |
+| Picker tema di Settings + Command Palette ("Preferences: Color Theme", Ctrl+K Ctrl+T) + menu View | ✅ |
+| Menu bar File/Edit/Selection/View/Go/Run/Terminal/Help (30px) + judul jendela "file — folder — LuminaCode" | ✅ |
+| Welcome page ala vscode.dev: "LuminaCode — Editing evolved", Start (New File / Open Folder / Open File / Show All Commands), Recent, Color Theme, kolom Walkthroughs | ✅ |
+| Explorer: ikon file berwarna per ekstensi + folder kuning, folder dulu lalu file, indent guide, chevron, toolbar ikon (New File / New Folder / Refresh / Collapse All), banner nama folder tebal, empty state "You have not yet opened a folder." + tombol Open Folder | ✅ |
+| Tab editor 35px: ikon file, garis atas aksen saat aktif, tombol tutup hanya saat hover/aktif, dot dirty hanya saat ada perubahan belum disimpan | ✅ |
+| Search: hasil dikelompokkan per file + jumlah match, kata cocok di-highlight kuning, toggle Aa / ab / .* (regex — didukung Rust via crate `regex`), auto-search saat mengetik | ✅ |
+| Source Control: huruf status berwarna per file (M kuning / A hijau / D merah / R hijau / U hijau, dari `git status --porcelain`), nama repo, badge jumlah perubahan di Activity Bar | ✅ |
+| Status bar 22px ala VS Code: remote `><`, branch (+n), 0 Problems, model AI, kata/baris/karakter, Spaces: 2, UTF-8, LF, bahasa, Ln/Col, bel — tanpa nama file / Saved / tombol Terminal | ✅ |
+| Command Palette 600px: fuzzy matching subsequence ala VS Code | ✅ |
+| Run panel: pilih Configuration (Auto/Node/Python/PowerShell/Shell) | ✅ |
+| Extensions panel: ada kolom Search (filter built-in) | ✅ |
+| Buka file via dialog native (Ctrl+O) — Rust `pick_file` baru | ✅ |
+
+### Yang sengaja tidak ada (demi ringan)
+- Extension Marketplace VS Code (butuh extension host + Node) — hanya built-in.
+- Akun / sinkronisasi Settings (Accounts panel hanya placeholder).
+- Tab `Ports` hanya placeholder ("No forwarded ports."); tidak ada `Debug Console` — terminal PowerShell tetap penuh.
+- Title bar native OS tetap dipakai (bukan title bar custom) — menu bar di dalam app meniru layout VS Code.
+- Monaco, marked.js, xterm.js tetap dari CDN (butuh internet saat pertama pakai).
 
 | Fitur | Status |
 |---|---|
@@ -111,20 +153,14 @@ setup Rust, install Tauri CLI, `cargo tauri build` (bundling installer
 dimatikan di `tauri.conf.json`), lalu exe dibungkus ZIP dan di-upload
 sebagai artifact `LuminaCode-windows-portable`. Tidak ada `.msi` di v0.1.
 
-### Push ke repo baru (belum dilakukan — repo luminacode2 belum dibuat)
+### Push update ke repo (repo sudah ada: yogaxdd/luminacode2, branch main)
 
 ```powershell
-# 1. Buat repo BARU di GitHub: yogaxdd/luminacode2 (kosong, tanpa README/.gitignore dari GitHub).
-#    JANGAN pakai yogaxdd/luminacode — repo itu sudah ada isinya, jangan ditimpa.
-# 2. Dari folder proyek ini:
-git init
 git add .
-git commit -m "LuminaCode v1 — Tauri 2 + Rust"
-git branch -M main
-git remote add origin https://github.com/yogaxdd/luminacode2.git
-git push -u origin main
-# 3. Buka tab Actions di repo baru → run "Build Windows Portable" → download
-#    artifact LuminaCode-windows-portable (ZIP) → ekstrak → jalankan LuminaCode.exe
+git commit -m "LuminaCode v2.4.12.2026 — ..."
+git push origin main
+# Buka tab Actions di repo → run "Build Windows Portable" → download
+# artifact LuminaCode-windows-portable (ZIP) → ekstrak → jalankan LuminaCode.exe
 ```
 
 
@@ -190,18 +226,24 @@ Laporkan angkanya — baru setelah itu klaim RAM-nya sah.
 
 ## Yang belum terverifikasi
 
-- `cargo tauri build` (Windows) **belum** jalan sampai sukses — belum ada
-  run GH Actions untuk repo ini (repo `luminacode2` belum dibuat/dipush).
-  Yang sudah terverifikasi di sandbox Linux ini (4 Des, Rust 1.100.1):
-  `cargo check` berhasil resolve semua dependency (445 paket,
-  `Cargo.lock` 112 KB ter-generate dan di-commit) dan kompilasi berjalan
-  sampai gagal di `gdk-sys` — BUKAN error kode Rust, tapi karena sandbox
-  Linux ini tidak punya system library `gdk-3.0` (GTK, khusus build
-  Tauri di Linux). Build Windows tidak butuh library itu. Sintaks
-  `src-tauri/src/main.rs` lolos `rustfmt --check`, `src/main.js` lolos
-  `node --check`, `tauri.conf.json` + workflow YAML valid.
+- Build Windows v1.0, v1.1, v1.2 **sudah sukses** di GH Actions
+  (exe 11,5 MB, ZIP ~3,96 MB). Build **v2.4.12.2026 masih menunggu**
+  run Actions terbaru — termasuk dependensi baru `regex` (crate ringan,
+  tanpa system library tambahan) dan dua command baru (`create_dir`,
+  `pick_file`).
+- Yang sudah terverifikasi di sandbox Linux ini (4 Des): `cargo metadata`
+  menerima versi `2.4.12+2026`; `src-tauri/src/main.rs` lolos
+  `cargo fmt --check`; `src/main.js` lolos `node --check`; semua ID
+  yang dipakai JS ada di HTML; semua `invoke` punya command Rust
+  terdaftar; nol emoji di `src/`. `cargo check` di Linux tetap gagal di
+  `gdk-sys` (bukan error kode — sandbox Linux tidak punya GTK untuk
+  build Tauri Linux; build Windows tidak butuh library itu).
 - Koneksi AI ke 9router asli **belum dites** dari app ini (baru pola yang
   sama seperti versi iPad). Tes dengan tombol **Tes Koneksi** di Settings
   setelah install.
 - Monaco butuh internet saat pertama buka (CDN jsDelivr) — belum ada
-  Monaco offline/bundled di v0.1.
+  Monaco offline/bundled.
+- Menjalankan exe, dialog folder/file native, terminal PowerShell
+  interaktif, git branch/checkout, dan **angka RAM asli** tetap harus
+  dites di Windows 11 asli (laptop Yoga) — target idle 100–180 MB
+  masih perkiraan.

@@ -1,4 +1,8 @@
-/* LuminaCode v0.1 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+/* LuminaCode 2.4.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+   Referensi tampilan: vscode.dev (VS Code for the Web, tema default
+   Dark Modern) + source microsoft/vscode (commit 7362e1a) — dipakai
+   sebagai REFERENSI UI saja (layout, ukuran, warna, ikon, label),
+   bukan copy kode VS Code.
    Pola Monaco + AI diadaptasi dari versi iPad (monaco.html,
    NineRouterService.swift) — ditulis ulang untuk web/Tauri, bukan copy Swift.
    TIDAK ADA API key / IP hardcode: Settings diisi user, tersimpan lokal. */
@@ -28,10 +32,58 @@ const DEFAULT_MODEL = 'cx/gpt-6-sol';
 function modelName(id) { const m = GPT_MODELS.find((x) => x.id === id); return m ? m.name : (id || '-'); }
 const settings = Object.assign({
   baseUrl: '', apiKey: '', model: DEFAULT_MODEL,
-  wordWrap: true, minimap: true, fontSize: 14, theme: 'vs-dark',
+  wordWrap: true, minimap: true, fontSize: 14, theme: 'dark-modern',
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 if (!GPT_MODELS.some((m) => m.id === settings.model)) settings.model = DEFAULT_MODEL;
 function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+
+// ---------- Tema (full UI) ----------
+// Referensi: vscode.dev = Dark Modern (default). Dark+ = tema klasik
+// VS Code desktop. Monokai = palet Monokai VS Code asli. SEMUA komponen
+// UI (sidebar, Activity Bar, panel AI, status bar, tab, breadcrumbs,
+// panel bawah, Command Palette, Settings, editor, terminal) memakai
+// variabel CSS di styles.css — ganti tema = ganti seluruh interface.
+// Tambah tema baru = tambah 1 entri di THEMES + 1 blok [data-theme] di CSS.
+const THEMES = {
+  'dark-modern': { label: 'Dark Modern', monaco: 'luminacode-dark-modern', termBg: '#1f1f1f', termFg: '#cccccc' },
+  'dark-plus': { label: 'Dark+', monaco: 'vs-dark', termBg: '#1e1e1e', termFg: '#d4d4d4' },
+  monokai: { label: 'Monokai', monaco: 'luminacode-monokai', termBg: '#272822', termFg: '#f8f8f2' },
+};
+function themeDef(id) { return THEMES[id] || THEMES['dark-modern']; }
+// Migrasi nilai tema lama (v1.x): 'vs-dark' -> 'dark-plus', 'vs' -> 'dark-modern'.
+if (settings.theme === 'vs-dark') settings.theme = 'dark-plus';
+else if (settings.theme === 'vs' || !THEMES[settings.theme]) settings.theme = 'dark-modern';
+let monacoThemesDefined = false;
+function defineMonacoThemes() {
+  if (monacoThemesDefined || typeof monaco === 'undefined') return;
+  monaco.editor.defineTheme('luminacode-dark-modern', {
+    base: 'vs-dark', inherit: true, rules: [],
+    colors: { 'editor.background': '#1f1f1f', 'editor.foreground': '#cccccc', 'editor.lineHighlightBackground': '#2a2d2e', 'editorLineNumber.foreground': '#858585', 'editorLineNumber.activeForeground': '#c6c6c6', 'editor.selectionBackground': '#264f78', 'editor.inactiveSelectionBackground': '#3a3d41' },
+  });
+  monaco.editor.defineTheme('luminacode-monokai', {
+    base: 'vs-dark', inherit: true,
+    rules: [
+      { token: 'comment', foreground: '75715e', fontStyle: 'italic' },
+      { token: 'string', foreground: 'e6db74' },
+      { token: 'keyword', foreground: 'f92672' },
+      { token: 'number', foreground: 'ae81ff' },
+      { token: 'type', foreground: '66d9ef' },
+      { token: 'identifier', foreground: 'f8f8f2' },
+      { token: 'delimiter', foreground: 'f8f8f2' },
+      { token: 'operator', foreground: 'f92672' },
+    ],
+    colors: { 'editor.background': '#272822', 'editor.foreground': '#f8f8f2', 'editor.lineHighlightBackground': '#3e3d32', 'editorLineNumber.foreground': '#90908a', 'editorLineNumber.activeForeground': '#f8f8f2', 'editor.selectionBackground': '#878b9180', 'editor.inactiveSelectionBackground': '#3e3d32', 'editorCursor.foreground': '#f8f8f0', 'editorWhitespace.foreground': '#3b3a32' },
+  });
+  monacoThemesDefined = true;
+}
+function applyTheme(id) {
+  if (!THEMES[id]) id = 'dark-modern';
+  settings.theme = id;
+  document.documentElement.dataset.theme = id;
+  if (monacoReady) { defineMonacoThemes(); monaco.editor.setTheme(themeDef(id).monaco); }
+  if (xterm) xterm.options.theme = { background: themeDef(id).termBg, foreground: themeDef(id).termFg };
+  saveSettings(); syncSettingsForm();
+}
 
 // ---------- State ----------
 let rootFolder = localStorage.getItem('luminacode.rootFolder') || '';
@@ -57,6 +109,15 @@ function langFor(path) {
   return LANG_FROM_EXT[ext] || 'plaintext';
 }
 function fileName(p) { return p.split(/[\\/]/).pop(); }
+
+// ---------- Ikon file (gaya Seti/Codicon, inline SVG, tanpa emoji) ----------
+const FILE_ICONS = { js: '#f7df1e', ts: '#3178c6', jsx: '#61dafb', tsx: '#61dafb', json: '#cbcb41', html: '#e44d26', css: '#42a5f5', scss: '#cd6799', py: '#3776ab', md: '#519aba', rs: '#dea584', go: '#00add8', java: '#e76f00', kt: '#7f52ff', c: '#5555ff', cpp: '#649ad2', h: '#649ad2', sh: '#4eaa25', ps1: '#012456', xml: '#e37933', yaml: '#cb171e', yml: '#cb171e', sql: '#e38c00', swift: '#f05138', txt: '#8a8a8a', toml: '#9c4221', ini: '#9c4221' };
+function fileIconSvg(name, isDir) {
+  if (isDir) return '<svg class="file-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="#dcb67a"/></svg>';
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  const color = FILE_ICONS[ext] || '#8a8a8a';
+  return '<svg class="file-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5h5.5L12 5v9.5H3z" fill="' + color + '" opacity=".9"/><path d="M8.5 1.5V5H12" fill="#1e1e1e" opacity=".35"/></svg>';
+}
 function activeTab() { return tabs.find((t) => t.id === activeTabId) || null; }
 
 // ---------- Monaco ----------
@@ -64,8 +125,9 @@ function initMonaco() {
   if (typeof require === 'undefined') { $('editor-fallback').classList.remove('hidden'); return; }
   require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs' } });
   require(['vs/editor/editor.main'], function () {
+    defineMonacoThemes();
     editor = monaco.editor.create($('editor'), {
-      value: '', language: 'plaintext', theme: settings.theme,
+      value: '', language: 'plaintext', theme: themeDef(settings.theme).monaco,
       automaticLayout: true, minimap: { enabled: settings.minimap },
       fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
       tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
@@ -80,7 +142,7 @@ function applyEditorOptions() {
   if (!editor) return;
   editor.updateOptions({ wordWrap: settings.wordWrap ? 'on' : 'off', minimap: { enabled: settings.minimap }, fontSize: settings.fontSize });
   if (editorRight) editorRight.updateOptions({ wordWrap: settings.wordWrap ? 'on' : 'off', minimap: { enabled: settings.minimap }, fontSize: settings.fontSize });
-  monaco.editor.setTheme(settings.theme);
+  monaco.editor.setTheme(themeDef(settings.theme).monaco);
 }
 
 function bindEditorChanges(ed, pane) {
@@ -107,7 +169,7 @@ function showTabInPane(tb, pane) {
 function ensureRightEditor() {
   if (editorRight || !monacoReady) return;
   editorRight = monaco.editor.create($('editor-right'), {
-    value: '', language: 'plaintext', theme: settings.theme,
+    value: '', language: 'plaintext', theme: themeDef(settings.theme).monaco,
     automaticLayout: true, minimap: { enabled: settings.minimap },
     fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
     tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
@@ -121,7 +183,7 @@ function renderSplitTabs() {
   tabs.filter((x) => x.id !== activeTabId).forEach((tb) => {
     const el = document.createElement('div');
     el.className = 'tab' + (tb.id === rightTabId ? ' active' : '');
-    el.innerHTML = '<span>' + escapeHtml(tb.name) + '</span><span class="dirty">' + (tb.dirty ? '●' : '') + '</span>';
+    el.innerHTML = fileIconSvg(tb.name) + '<span>' + escapeHtml(tb.name) + '</span>' + (tb.dirty ? '<span class="dirty" title="Unsaved changes"></span>' : '');
     el.onclick = () => { rightTabId = tb.id; showTabInPane(tb, 'right'); renderSplitTabs(); };
     bar.appendChild(el);
   });
@@ -234,21 +296,40 @@ function renderOutline() {
 }
 
 // ---------- Search in Files (v1) ----------
+// Search ala VS Code: hasil dikelompokkan per file, kata cocok di-highlight,
+// toggle Aa (case) / ab (whole word) / .* (regex), auto-search saat mengetik.
+let searchTimer = null;
+const searchState = { caseSensitive: false, wholeWord: false, regex: false };
+function escapeRegExp(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 async function doSearch() {
-  const q = $('search-input').value.trim();
-  if (!q) { $('search-status').textContent = 'Ketik kata kunci dulu.'; return; }
+  const q = $('search-input').value;
+  if (!q.trim()) { $('search-status').textContent = 'Ketik kata kunci dulu.'; $('search-results').innerHTML = ''; return; }
   if (!rootFolder) { $('search-status').textContent = 'Buka folder dulu.'; return; }
   $('search-status').textContent = 'Mencari…';
   try {
-    const res = await invoke('search_in_files', { root: rootFolder, query: q, caseSensitive: $('search-case').checked, wholeWord: $('search-word').checked });
+    const res = await invoke('search_in_files', { root: rootFolder, query: q, caseSensitive: searchState.caseSensitive, wholeWord: searchState.wholeWord, regex: searchState.regex });
     const box = $('search-results'); box.innerHTML = '';
-    $('search-status').textContent = res.length + ' hasil' + (res.length >= 500 ? ' (dibatasi 500)' : '');
-    res.forEach((m) => {
-      const el = document.createElement('div');
-      el.className = 'search-hit';
-      el.innerHTML = '<div class="f">' + escapeHtml(m.path.replace(rootFolder, '')) + ' : ' + m.line + '</div><div class="t">' + escapeHtml(m.text) + '</div>';
-      el.onclick = async () => { await openFile(m.path); window.goToLine(m.line); };
-      box.appendChild(el);
+    $('search-status').textContent = res.length + ' hasil di ' + new Set(res.map((m) => m.path)).size + ' file' + (res.length >= 500 ? ' (dibatasi 500)' : '');
+    let pattern = null;
+    try { pattern = new RegExp(searchState.regex ? q : escapeRegExp(q), searchState.caseSensitive ? 'g' : 'gi'); } catch (e) { pattern = null; }
+    const byFile = {};
+    res.forEach((m) => { (byFile[m.path] = byFile[m.path] || []).push(m); });
+    Object.keys(byFile).sort().forEach((path) => {
+      const ms = byFile[path];
+      const head = document.createElement('div');
+      head.className = 'search-file-head';
+      head.innerHTML = escapeHtml(path.replace(rootFolder, '').replace(/^[/\\]/, '')) + '<span class="cnt">' + ms.length + '</span>';
+      head.onclick = () => openFile(path);
+      box.appendChild(head);
+      ms.forEach((m) => {
+        const el = document.createElement('div');
+        el.className = 'search-hit';
+        let tHtml = escapeHtml(m.text);
+        if (pattern) { pattern.lastIndex = 0; tHtml = tHtml.replace(pattern, (x) => '<mark>' + escapeHtml(x) + '</mark>'); }
+        el.innerHTML = '<div class="f">' + m.line + '</div><div class="t">' + tHtml + '</div>';
+        el.onclick = async () => { await openFile(m.path); window.goToLine(m.line); };
+        box.appendChild(el);
+      });
     });
   } catch (e) { $('search-status').textContent = 'Gagal: ' + e; }
 }
@@ -325,7 +406,7 @@ function renderTabs() {
   tabs.forEach((t) => {
     const el = document.createElement('div');
     el.className = 'tab' + (t.id === activeTabId ? ' active' : '');
-    el.innerHTML = '<span>' + escapeHtml(t.name) + '</span><span class="dirty">' + (t.dirty ? '●' : '') + '</span><span class="close" title="Tutup">×</span>';
+    el.innerHTML = fileIconSvg(t.name) + '<span>' + escapeHtml(t.name) + '</span>' + (t.dirty ? '<span class="dirty" title="Unsaved changes"></span>' : '<span class="dirty" style="visibility:hidden"></span>') + '<span class="close" title="Tutup">×</span>';
     el.onclick = (e) => {
       if (e.target.classList.contains('close')) { closeTab(t.id); return; }
       activeTabId = t.id; showTab(t); renderTabs();
@@ -381,26 +462,35 @@ async function closeTab(id) {
 }
 function renderStatus() {
   const t = activeTab();
-  $('st-file').textContent = t ? t.name : 'Tidak ada file';
   $('st-lang').textContent = t ? t.language : 'Plain Text';
   $('st-model').textContent = 'Model: ' + modelName(settings.model);
   const txt = t ? (t.draft != null ? t.draft : t.content) : '';
   const words = txt.trim() ? txt.trim().split(/\s+/).length : 0;
   $('st-words').textContent = t ? (words + ' kata · ' + txt.split('\n').length + ' baris · ' + txt.length + ' karakter') : '';
-  const s = $('st-save');
-  if (t) { s.textContent = t.dirty ? 'Unsaved' : 'Saved'; s.classList.toggle('unsaved', t.dirty); }
-  else { s.textContent = 'Saved'; s.classList.remove('unsaved'); }
+  if (!t) $('st-pos').textContent = 'Ln 1, Col 1';
+  $('st-errors').textContent = '0 Problems';
+  // Judul jendela ala VS Code: "file — folder — LuminaCode".
+  const title = (t ? t.name + (t.dirty ? ' ●' : '') + ' — ' : '') + (rootFolder ? fileName(rootFolder) + ' — ' : '') + 'LuminaCode';
+  document.title = title;
+  const wt = $('window-title'); if (wt) wt.textContent = title;
 }
 
 // ---------- Git ----------
 async function refreshGitInfo() {
-  if (!rootFolder) { $('st-branch-text').textContent = '-'; return; }
+  if (!rootFolder) { $('st-branch-text').textContent = '-'; $('scm-repo').textContent = 'No repository'; return; }
+  $('scm-repo').textContent = 'Repository: ' + rootFolder;
   try {
     gitState = await invoke('git_info', { root: rootFolder });
     const b = $('st-branch');
     const n = gitState.changed.length;
     $('st-branch-text').textContent = gitState.branch + (n ? ' +' + n : '');
     b.classList.toggle('has-changes', n > 0);
+    const actScm = document.querySelector('.act[data-panel="scm"]');
+    if (actScm) {
+      let badge = actScm.querySelector('.act-badge');
+      if (n > 0) { if (!badge) { badge = document.createElement('span'); badge.className = 'act-badge'; actScm.appendChild(badge); } badge.textContent = String(n); }
+      else if (badge) badge.remove();
+    }
     const ab = [];
     if (gitState.ahead) ab.push(gitState.ahead + ' ahead');
     if (gitState.behind) ab.push(gitState.behind + ' behind');
@@ -458,16 +548,17 @@ async function loadTree(container, path, depth) {
   let entries;
   try { entries = await invoke('list_dir', { path }); }
   catch (e) { container.innerHTML = '<div class="tree-item">Gagal baca folder: ' + escapeHtml(String(e)) + '</div>'; return; }
+  entries.sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name) : (a.is_dir ? -1 : 1)));
   entries.forEach((en) => {
     const el = document.createElement('div');
     el.className = 'tree-item ' + (en.is_dir ? 'dir' : 'file');
-    el.textContent = (en.is_dir ? '▸ ' : '  ') + en.name;
+    el.innerHTML = (en.is_dir ? '<span class="chev">▸</span>' : '<span class="chev"></span>') + fileIconSvg(en.name, en.is_dir) + '<span>' + escapeHtml(en.name) + '</span>';
     el.title = en.path;
     el.onclick = async () => {
       if (en.is_dir) {
         const kids = el.nextSibling;
-        if (kids && kids.classList && kids.classList.contains('tree-children')) { kids.remove(); el.textContent = '▸ ' + en.name; return; }
-        el.textContent = '▾ ' + en.name;
+        if (kids && kids.classList && kids.classList.contains('tree-children')) { kids.remove(); el.querySelector('.chev').textContent = '▸'; return; }
+        el.querySelector('.chev').textContent = '▾';
         const wrap = document.createElement('div'); wrap.className = 'tree-children';
         el.after(wrap); await loadTree(wrap, en.path, depth + 1);
       } else { document.querySelectorAll('.tree-item.file.active').forEach((x) => x.classList.remove('active')); el.classList.add('active'); openFile(en.path); }
@@ -479,7 +570,9 @@ async function setRootFolder(path) {
   rootFolder = path; localStorage.setItem('luminacode.rootFolder', path);
   refreshGitInfo();
   if (termStarted && xterm) termWrite('cd "' + path.replace(/"/g, '') + '"\r');
-  $('folder-name').textContent = path;
+  $('folder-name').textContent = path.split(/[\\/]/).filter(Boolean).pop() || path;
+  $('folder-chev').textContent = '▾';
+  $('explorer-empty').classList.add('hidden');
   const tree = $('tree'); tree.innerHTML = '';
   await loadTree(tree, path, 0);
 }
@@ -500,7 +593,10 @@ const COMMANDS = [
   { id: 'goto', label: 'Go to Line… (Ctrl+G)', run: openGoToLine },
   { id: 'wrap', label: 'Toggle Word Wrap', run: () => { settings.wordWrap = !settings.wordWrap; saveSettings(); applyEditorOptions(); syncSettingsForm(); } },
   { id: 'minimap', label: 'Toggle Minimap', run: () => { settings.minimap = !settings.minimap; saveSettings(); applyEditorOptions(); syncSettingsForm(); } },
-  { id: 'theme', label: 'Ganti Tema Editor (Dark/Light)', run: () => { settings.theme = settings.theme === 'vs-dark' ? 'vs' : 'vs-dark'; saveSettings(); applyEditorOptions(); syncSettingsForm(); } },
+  { id: 'theme', label: 'Preferences: Color Theme', run: () => openPalette('Color Theme') },
+  { id: 'theme-dark-modern', label: 'Color Theme: Dark Modern (vscode.dev)', run: () => applyTheme('dark-modern') },
+  { id: 'theme-dark-plus', label: 'Color Theme: Dark+', run: () => applyTheme('dark-plus') },
+  { id: 'theme-monokai', label: 'Color Theme: Monokai', run: () => applyTheme('monokai') },
   { id: 'format', label: 'Format Document', run: () => { if (editor) editor.getAction('editor.action.formatDocument')?.run(); } },
   { id: 'new-file', label: 'File Baru (di folder aktif)', run: createNewFile },
   { id: 'ai', label: 'Buka Panel AI', run: () => showPanel('ai') },
@@ -516,15 +612,30 @@ const COMMANDS = [
   { id: 'saveall', label: 'Simpan Semua File', run: saveAllTabs },
   { id: 'searchfiles', label: 'Cari di File…', run: () => { showPanel('search'); $('search-input').focus(); } },
 ];
-function openPalette() {
+function openPalette(q0) {
   $('palette').classList.remove('hidden');
-  const input = $('palette-input'); input.value = ''; renderPaletteList('');
+  const input = $('palette-input'); input.value = q0 || ''; renderPaletteList(input.value);
   input.focus();
+}
+function fuzzyScore(label, q) {
+  // Subsequence match ala VS Code: huruf query harus muncul berurutan.
+  let li = 0, score = 0, last = -1;
+  const l = label.toLowerCase(), qq = q.toLowerCase();
+  for (let i = 0; i < qq.length; i++) {
+    const idx = l.indexOf(qq[i], li);
+    if (idx === -1) return -1;
+    if (idx === last + 1) score += 2; else score += 1;
+    if (idx === 0 || l[idx - 1] === ' ' || l[idx - 1] === ':') score += 1;
+    last = idx; li = idx + 1;
+  }
+  return score;
 }
 function renderPaletteList(q) {
   const list = $('palette-list'); list.innerHTML = '';
-  const query = q.trim().toLowerCase();
-  const items = COMMANDS.filter((c) => !query || c.label.toLowerCase().includes(query.replace(/^>/, '').trim()));
+  const query = q.trim().replace(/^>/, '').trim();
+  const items = COMMANDS.map((c) => ({ c, s: query ? fuzzyScore(c.label, query) : 0 }))
+    .filter((x) => !query || x.s >= 0)
+    .sort((a, b) => b.s - a.s).map((x) => x.c);
   items.forEach((c, i) => {
     const el = document.createElement('div');
     el.className = 'cmd' + (i === 0 ? ' sel' : ''); el.textContent = c.label;
@@ -549,6 +660,100 @@ async function createNewFile() {
   try { await invoke('write_text_file', { path, content: '' }); openFile(path); setRootFolder(rootFolder); }
   catch (e) { alert('Gagal buat file:\n' + e); }
 }
+async function createNewFolder() {
+  if (!rootFolder) { alert('Buka folder dulu.'); return; }
+  const name = prompt('Nama folder baru:', 'folder-baru'); if (!name) return;
+  const path = rootFolder.replace(/[\\/]$/, '') + '\\' + name;
+  try { await invoke('create_dir', { path }); setRootFolder(rootFolder); }
+  catch (e) { alert('Gagal buat folder:\n' + e); }
+}
+async function openFileFlow() {
+  try { const picked = await invoke('pick_file'); if (picked) openFile(picked); }
+  catch (e) { logOutput('Gagal buka dialog file: ' + e); }
+}
+
+// ---------- Menu bar (File/Edit/Selection/View/Go/Run/Terminal/Help) ----------
+const MENUS = {
+  file: [
+    ['New File', 'Ctrl+N', createNewFile],
+    ['Open Folder…', 'Ctrl+K Ctrl+O', openFolderFlow],
+    ['Open File…', 'Ctrl+O', openFileFlow],
+    ['—'],
+    ['Save', 'Ctrl+S', saveActiveTab],
+    ['Save All', null, saveAllTabs],
+    ['—'],
+    ['Close Tab', null, () => closeTab(activeTabId)],
+  ],
+  edit: [
+    ['Undo', 'Ctrl+Z', () => editor && editor.trigger('menu', 'undo', null)],
+    ['Redo', 'Ctrl+Y', () => editor && editor.trigger('menu', 'redo', null)],
+    ['—'],
+    ['Find', 'Ctrl+F', () => editor && editor.getAction('actions.find')?.run()],
+    ['Replace', 'Ctrl+H', () => { showPanel('search'); $('search-input').focus(); }],
+  ],
+  selection: [
+    ['Select All', 'Ctrl+A', () => editor && editor.getAction('editor.action.selectAll')?.run()],
+    ['Copy Line Up', 'Shift+Alt+↑', () => editor && editor.getAction('editor.action.copyLinesUpAction')?.run()],
+    ['Move Line Down', 'Alt+↓', () => editor && editor.getAction('editor.action.moveLinesDownAction')?.run()],
+  ],
+  view: [
+    ['Command Palette…', 'Ctrl+Shift+P', () => openPalette()],
+    ['Explorer', 'Ctrl+Shift+E', () => showPanel('explorer')],
+    ['Search', 'Ctrl+Shift+F', () => showPanel('search')],
+    ['Source Control', 'Ctrl+Shift+G', () => showPanel('scm')],
+    ['Run and Debug', 'Ctrl+Shift+D', () => showPanel('run')],
+    ['Extensions', 'Ctrl+Shift+X', () => showPanel('extensions')],
+    ['Toggle Terminal', 'Ctrl+`', toggleTerminal],
+    ['Toggle Secondary Side Bar', null, () => toggleSecondary()],
+    ['—'],
+    ['Color Theme: Dark Modern', null, () => applyTheme('dark-modern')],
+    ['Color Theme: Dark+', null, () => applyTheme('dark-plus')],
+    ['Color Theme: Monokai', null, () => applyTheme('monokai')],
+  ],
+  go: [
+    ['Go to Line…', 'Ctrl+G', openGoToLine],
+    ['Go to File…', 'Ctrl+P', () => openPalette()],
+  ],
+  run: [
+    ['Run File', null, runActiveFile],
+    ['Start Debugging', 'F5', runActiveFile],
+  ],
+  terminal: [
+    ['New Terminal', 'Ctrl+Shift+`', () => { toggleTerminal(); }],
+    ['Toggle Terminal', 'Ctrl+`', toggleTerminal],
+    ['Restart Terminal', null, restartTerminal],
+  ],
+  help: [
+    ['Show All Commands', null, () => openPalette()],
+    ['About LuminaCode', null, () => alert('LuminaCode 2.4.12.2026\nEditor super ringan gaya VS Code (Tauri + Rust).\nReferensi tampilan: vscode.dev (Dark Modern).\nAI: 9router, 6 model CodePad.')],
+  ],
+};
+let openMenuName = null;
+function openMenu(name, btn) {
+  const dd = $('menu-dropdown');
+  if (openMenuName === name) { closeMenu(); return; }
+  openMenuName = name;
+  document.querySelectorAll('.menu-item').forEach((b) => b.classList.toggle('open', b.dataset.menu === name));
+  dd.innerHTML = '';
+  MENUS[name].forEach(([label, kbd, run]) => {
+    if (label === '—') { const sep = document.createElement('div'); sep.className = 'menu-sep'; dd.appendChild(sep); return; }
+    const row = document.createElement('div');
+    row.className = 'menu-row';
+    row.innerHTML = '<span>' + escapeHtml(label) + '</span>' + (kbd ? '<span class="kbd">' + escapeHtml(kbd) + '</span>' : '');
+    row.onclick = () => { closeMenu(); if (run) run(); };
+    dd.appendChild(row);
+  });
+  const r = btn.getBoundingClientRect();
+  dd.style.left = r.left + 'px'; dd.style.top = (r.bottom + 2) + 'px';
+  dd.classList.remove('hidden');
+}
+function closeMenu() { openMenuName = null; $('menu-dropdown').classList.add('hidden'); document.querySelectorAll('.menu-item').forEach((b) => b.classList.remove('open')); }
+document.querySelectorAll('.menu-item').forEach((b) => {
+  b.onclick = (e) => { e.stopPropagation(); openMenu(b.dataset.menu, b); };
+  b.onmouseenter = () => { if (openMenuName && openMenuName !== b.dataset.menu) openMenu(b.dataset.menu, b); };
+});
+document.addEventListener('click', (e) => { if (openMenuName && !e.target.closest('#menu-dropdown') && !e.target.closest('.menu-item')) closeMenu(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
 
 // ---------- Panel switching ----------
 const LEFT_PANELS = ['explorer', 'search', 'scm', 'run', 'extensions', 'account', 'settings'];
@@ -592,7 +797,7 @@ function readSettingsForm() {
   settings.minimap = $('set-minimap').checked;
   settings.fontSize = parseInt($('set-fontsize').value, 10) || 14;
   settings.theme = $('set-theme').value;
-  saveSettings(); applyEditorOptions(); renderStatus();
+  saveSettings(); applyTheme(settings.theme);
 }
 async function refreshModels() {
   // v1.1: ini TES KONEKSI saja. Picker model tetap 6 model CodePad —
@@ -771,7 +976,7 @@ async function ensureTerminal() {
   if (termStarted && xterm) return;
   try { await loadXterm(); } catch (e) { logOutput('Terminal: ' + e.message); return; }
   if (!xterm) {
-    xterm = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: '#1e1e1e', foreground: '#cccccc' } });
+    xterm = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: themeDef(settings.theme).termBg, foreground: themeDef(settings.theme).termFg } });
     xterm.open($('term-xterm'));
     xterm.onData((d) => { if (termStarted) invoke('term_write', { data: d }).catch(() => {}); });
     xterm.onResize((s) => { if (termStarted) invoke('term_resize', { cols: s.cols, rows: s.rows }).catch(() => {}); });
@@ -826,10 +1031,11 @@ async function renderScm() {
   if (!list.length) { ch.innerHTML = '<div class="hint" style="padding:4px">Tidak ada perubahan.</div>'; }
   else {
     ch.innerHTML = '';
-    list.forEach((f) => {
+    list.forEach((f, i) => {
       const el = document.createElement('div');
       el.className = 'scm-item';
-      el.innerHTML = '<span class="st">M</span>' + escapeHtml(f);
+      const st = (gitState.changed_status && gitState.changed_status[i]) || 'M';
+      el.innerHTML = '<span class="st ' + st + '">' + st + '</span>' + escapeHtml(f);
       el.title = f; el.onclick = () => openFile(rootFolder.replace(/[/\\]$/, '') + '/' + f);
       ch.appendChild(el);
     });
@@ -866,8 +1072,13 @@ function runActiveFile() {
   const tb = activeTab();
   if (!tb) { $('run-status').textContent = 'Buka file dulu.'; return; }
   const p = '"' + tb.path + '"';
+  const cfg = $('run-config') ? $('run-config').value : 'auto';
   let cmd = null;
-  if (tb.language === 'javascript' || tb.language === 'typescript') cmd = 'node ' + p;
+  if (cfg === 'node') cmd = 'node ' + p;
+  else if (cfg === 'python') cmd = 'python ' + p;
+  else if (cfg === 'powershell') cmd = 'powershell -File ' + p;
+  else if (cfg === 'shell') cmd = 'bash ' + p;
+  else if (tb.language === 'javascript' || tb.language === 'typescript') cmd = 'node ' + p;
   else if (tb.language === 'python') cmd = 'python ' + p;
   else if (tb.language === 'powershell') cmd = 'powershell -File ' + p;
   else if (tb.language === 'shell') cmd = 'bash ' + p;
@@ -896,8 +1107,10 @@ function renderExtensions() {
 
 // ---------- Wire up ----------
 $('btn-open-folder').onclick = openFolderFlow;
-$('btn-open-folder-2').onclick = openFolderFlow;
-$('btn-new-file').onclick = createNewFile;
+$('btn-tree-new-file').onclick = createNewFile;
+$('btn-tree-new-folder').onclick = createNewFolder;
+$('btn-tree-refresh').onclick = () => { if (rootFolder) setRootFolder(rootFolder); };
+$('btn-tree-collapse').onclick = () => { document.querySelectorAll('.tree-children').forEach((x) => x.remove()); document.querySelectorAll('.tree-item.dir .chev').forEach((c) => c.textContent = '▸'); };
 $('btn-save-settings').onclick = () => { readSettingsForm(); $('set-test-result').textContent = 'Settings tersimpan lokal.'; };
 $('btn-test-conn').onclick = refreshModels;
 $('btn-ai-send').onclick = sendAi;
@@ -907,11 +1120,14 @@ $('set-model').onchange = () => { readSettingsForm(); syncSettingsForm(); };
 $('btn-split').onclick = toggleSplit;
 $('btn-md-preview').onclick = toggleMdPreview;
 $('btn-toggle-secondary').onclick = () => toggleSecondary();
-$('btn-search').onclick = doSearch;
+function toggleSearchOpt(key, id) { searchState[key] = !searchState[key]; $(id).classList.toggle('on', searchState[key]); doSearch(); }
+$('search-case').onclick = () => toggleSearchOpt('caseSensitive', 'search-case');
+$('search-word').onclick = () => toggleSearchOpt('wholeWord', 'search-word');
+$('search-regex').onclick = () => toggleSearchOpt('regex', 'search-regex');
+$('search-input').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(doSearch, 300); });
 $('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
 $('btn-history-close').onclick = () => $('history-modal').classList.add('hidden');
 $('history-modal').addEventListener('click', (e) => { if (e.target.id === 'history-modal') $('history-modal').classList.add('hidden'); });
-$('st-terminal-btn').onclick = toggleTerminal;
 $('st-branch').onclick = openBranchPicker;
 $('btn-branch-close').onclick = () => $('branch-modal').classList.add('hidden');
 $('branch-modal').addEventListener('click', (e) => { if (e.target.id === 'branch-modal') $('branch-modal').classList.add('hidden'); });
@@ -922,6 +1138,7 @@ document.querySelectorAll('.ptab[data-ptab]').forEach((b) => b.onclick = () => s
 $('btn-scm-commit').onclick = doCommit;
 $('scm-message').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doCommit(); } });
 $('btn-run-file').onclick = runActiveFile;
+$('ext-search').addEventListener('input', (e) => { const q = e.target.value.toLowerCase(); document.querySelectorAll('.ext-item').forEach((el) => { el.style.display = el.textContent.toLowerCase().includes(q) ? '' : 'none'; }); });
 $('btn-ai-apply').onclick = () => {
   if (!lastAiAnswer) return;
   takeSnapshot(activeTab(), 'Apply AI');
@@ -941,12 +1158,23 @@ $('palette-input').addEventListener('keydown', (e) => {
   }
 });
 $('palette').addEventListener('click', (e) => { if (e.target.id === 'palette') closePalette(); });
+$('w-new-file').onclick = createNewFile;
+$('w-open-folder').onclick = openFolderFlow;
+$('w-open-file').onclick = openFileFlow;
+$('w-palette').onclick = () => openPalette();
+$('w-theme').onclick = () => openPalette('Color Theme');
+$('w-walk-start').onclick = () => { openFolderFlow(); };
+$('w-walk-keys').onclick = () => openPalette();
 $('btn-goto-go').onclick = () => { const n = parseInt($('goto-input').value, 10); closeGoToLine(); if (!isNaN(n)) window.goToLine(n); };
 $('btn-goto-cancel').onclick = closeGoToLine;
 $('goto-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-goto-go').click(); if (e.key === 'Escape') closeGoToLine(); });
 
+let ctrlK = false;
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
+  if (ctrlK && (e.key === 't' || e.key === 'T')) { e.preventDefault(); ctrlK = false; openPalette('Color Theme'); return; }
+  if (ctrlK && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); ctrlK = false; openFolderFlow(); return; }
+  if (mod && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); ctrlK = true; setTimeout(() => { ctrlK = false; }, 1200); return; }
   if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openPalette(); }
   else if (mod && e.shiftKey && (e.key === 'E' || e.key === 'e')) { e.preventDefault(); showPanel('explorer'); }
   else if (mod && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); showPanel('search'); $('search-input').focus(); }
@@ -954,6 +1182,7 @@ document.addEventListener('keydown', (e) => {
   else if (mod && e.shiftKey && (e.key === 'D' || e.key === 'd')) { e.preventDefault(); showPanel('run'); }
   else if (mod && e.shiftKey && (e.key === 'X' || e.key === 'x')) { e.preventDefault(); showPanel('extensions'); }
   else if (mod && (e.key === 'g' || e.key === 'G')) { e.preventDefault(); openGoToLine(); }
+  else if (mod && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); openFileFlow(); }
   else if (mod && (e.key === 's' || e.key === 'S')) { e.preventDefault(); saveActiveTab(); }
   else if (mod && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); openPalette(); }
   else if (mod && e.key === ',') { e.preventDefault(); showPanel('settings'); }
@@ -961,6 +1190,9 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- Init ----------
+const APP_VERSION = '2.4.12.2026';
+document.documentElement.dataset.theme = settings.theme;
+$('welcome-version').textContent = APP_VERSION;
 syncSettingsForm();
 // initMonaco() TIDAK dipanggil di sini — lazy saat file pertama dibuka (hemat RAM startup).
 if (rootFolder) setRootFolder(rootFolder);

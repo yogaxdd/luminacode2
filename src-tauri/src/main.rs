@@ -85,6 +85,13 @@ fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
     Ok(picked.map(|p| p.to_string()))
 }
 
+/// Dialog pilih file (Ctrl+O / Welcome > Open File) — pakai dialog native.
+#[tauri::command]
+fn pick_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = app.dialog().file().blocking_pick_file();
+    Ok(picked.map(|p| p.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // 9router — client OpenAI-compatible, diadaptasi dari pola
 // NineRouterService.swift di versi iPad (GET /models,
@@ -397,6 +404,7 @@ fn search_dir(
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
+    re: Option<&regex::Regex>,
     out: &mut Vec<SearchMatch>,
     cap: usize,
 ) {
@@ -421,7 +429,7 @@ fn search_dir(
         };
         if md.is_dir() {
             if !is_skipped_dir(&name) {
-                search_dir(&path, query, case_sensitive, whole_word, out, cap);
+                search_dir(&path, query, case_sensitive, whole_word, re, out, cap);
             }
             continue;
         }
@@ -443,47 +451,57 @@ fn search_dir(
             if out.len() >= cap {
                 return;
             }
-            let hay = if case_sensitive {
-                line.to_string()
+            let col_opt = if let Some(rx) = re {
+                // Regex: satu match per baris; whole_word sudah dibungkus \b
+                // di search_in_files, case via flag regex.
+                rx.find(line).map(|m| m.start())
             } else {
-                line.to_lowercase()
-            };
-            let mut start = 0usize;
-            while let Some(off) = hay[start..].find(&needle) {
-                let col = start + off;
-                let ok_word = if whole_word {
-                    let before_ok = col == 0
-                        || !hay.as_bytes()[col - 1].is_ascii_alphanumeric()
-                            && hay.as_bytes()[col - 1] != b'_';
-                    let end = col + needle.len();
-                    let after_ok = end >= hay.len()
-                        || !hay.as_bytes()[end].is_ascii_alphanumeric()
-                            && hay.as_bytes()[end] != b'_';
-                    before_ok && after_ok
+                let hay = if case_sensitive {
+                    line.to_string()
                 } else {
-                    true
+                    line.to_lowercase()
                 };
-                if ok_word {
-                    out.push(SearchMatch {
-                        path: path.to_string_lossy().to_string(),
-                        line: i + 1,
-                        column: col + 1,
-                        text: line.trim().to_string(),
-                    });
-                    break; // satu match per baris (seperti kebanyakan editor)
+                let mut start = 0usize;
+                let mut found: Option<usize> = None;
+                while let Some(off) = hay[start..].find(&needle) {
+                    let col = start + off;
+                    let ok_word = if whole_word {
+                        let before_ok = col == 0
+                            || !hay.as_bytes()[col - 1].is_ascii_alphanumeric()
+                                && hay.as_bytes()[col - 1] != b'_';
+                        let end = col + needle.len();
+                        let after_ok = end >= hay.len()
+                            || !hay.as_bytes()[end].is_ascii_alphanumeric()
+                                && hay.as_bytes()[end] != b'_';
+                        before_ok && after_ok
+                    } else {
+                        true
+                    };
+                    if ok_word {
+                        found = Some(col);
+                        break;
+                    }
+                    start = col + 1;
+                    if start >= hay.len() {
+                        break;
+                    }
                 }
-                start = col + 1;
-                if start >= hay.len() {
-                    break;
-                }
+                found
+            };
+            if let Some(col) = col_opt {
+                out.push(SearchMatch {
+                    path: path.to_string_lossy().to_string(),
+                    line: i + 1,
+                    column: col + 1,
+                    text: line.trim().to_string(),
+                });
             }
         }
     }
 }
 
 /// Cari teks di semua file teks di bawah `root` (rekursif).
-/// Opsi: case sensitive, whole word. Regex TIDAK didukung di v1
-/// (sengaja — tanpa crate tambahan, substring sudah cukup).
+/// Opsi: case sensitive, whole word, regex (toggle .* di panel Search).
 /// Hasil dibatasi 500 match.
 #[tauri::command]
 fn search_in_files(
@@ -491,6 +509,7 @@ fn search_in_files(
     query: String,
     case_sensitive: bool,
     whole_word: bool,
+    regex: bool,
 ) -> Result<Vec<SearchMatch>, String> {
     if query.trim().is_empty() {
         return Err("Kata kunci pencarian kosong.".into());
@@ -499,9 +518,42 @@ fn search_in_files(
     if !dir.is_dir() {
         return Err(format!("Bukan folder: {root}"));
     }
+    let re = if regex {
+        let pat = if whole_word {
+            format!(r"\b(?:{query})\b")
+        } else {
+            query.clone()
+        };
+        let compiled = regex::RegexBuilder::new(&pat)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .map_err(|e| format!("Regex tidak valid: {e}"))?;
+        Some(compiled)
+    } else {
+        None
+    };
     let mut out: Vec<SearchMatch> = Vec::new();
-    search_dir(dir, &query, case_sensitive, whole_word, &mut out, 500);
+    search_dir(
+        dir,
+        &query,
+        case_sensitive,
+        whole_word,
+        re.as_ref(),
+        &mut out,
+        500,
+    );
     Ok(out)
+}
+
+/// Buat folder (dipakai tombol New Folder di Explorer).
+#[tauri::command]
+fn create_dir(path: String) -> Result<String, String> {
+    let p = path.trim();
+    if p.is_empty() {
+        return Err("Path folder kosong.".into());
+    }
+    fs::create_dir_all(p).map_err(|e| format!("Gagal buat folder: {e}"))?;
+    Ok(p.to_string())
 }
 
 /// Baca cabang git aktif dari `.git/HEAD` di folder proyek.
@@ -624,6 +676,8 @@ struct GitInfo {
     branch: String,
     branches: Vec<String>,
     changed: Vec<String>,
+    /// Huruf status per file di `changed` (sejajar indeks): M/A/D/R/U.
+    changed_status: Vec<String>,
     ahead: Option<u32>,
     behind: Option<u32>,
     git_available: bool,
@@ -642,6 +696,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
                 branch: "main".to_string(),
                 branches: vec![],
                 changed: vec![],
+                changed_status: vec![],
                 ahead: None,
                 behind: None,
                 git_available: false,
@@ -656,6 +711,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
     }
     // Status via CLI git (opsional — gagal = list kosong, bukan error).
     let mut changed: Vec<String> = Vec::new();
+    let mut changed_status: Vec<String> = Vec::new();
     let mut git_available = false;
     if let Some(out) = run_git(rootp, &["status", "--porcelain=v1"]) {
         git_available = true;
@@ -663,11 +719,24 @@ fn git_info(root: String) -> Result<GitInfo, String> {
             if line.len() < 4 {
                 continue;
             }
+            let xy = &line[..2];
+            let st = if xy.contains('?') {
+                "U"
+            } else if xy.contains('A') {
+                "A"
+            } else if xy.contains('D') {
+                "D"
+            } else if xy.contains('R') {
+                "R"
+            } else {
+                "M"
+            };
             let mut path = line[3..].trim().to_string();
             if let Some((_, new)) = path.split_once(" -> ") {
                 path = new.to_string();
             }
             changed.push(path);
+            changed_status.push(st.to_string());
             if changed.len() >= 50 {
                 break;
             }
@@ -697,6 +766,7 @@ fn git_info(root: String) -> Result<GitInfo, String> {
         branch,
         branches,
         changed,
+        changed_status,
         ahead,
         behind,
         git_available,
@@ -827,7 +897,9 @@ fn main() {
             list_dir,
             read_text_file,
             write_text_file,
+            create_dir,
             pick_folder,
+            pick_file,
             get_models,
             ai_chat,
             term_start,
