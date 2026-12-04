@@ -324,8 +324,6 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>) -> Result<String, Stri
             child,
         });
     }
-    // child dipakai untuk kill/wait — simpan status hidup via try_wait di kill.
-    let _ = &mut child;
     Ok("Terminal PowerShell dimulai.".to_string())
 }
 
