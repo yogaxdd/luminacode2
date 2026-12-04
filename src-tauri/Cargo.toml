@@ -1,0 +1,28 @@
+[package]
+name = "luminacode2"
+version = "1.0.0"
+description = "LuminaCode — clone VS Code ringan untuk Windows (Tauri 2 + Rust)"
+authors = ["yogaxdd"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# Nama exe hasil build: LuminaCode.exe (bukan luminacode2.exe).
+# v0.1 didistribusikan sebagai exe PORTABLE dalam ZIP, bukan installer.
+[[bin]]
+name = "LuminaCode"
+path = "src/main.rs"

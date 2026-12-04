@@ -1,0 +1,673 @@
+// LuminaCode v0.1 — backend Rust (Tauri 2)
+// JANGAN hardcode API key / IP 9router di sini — semuanya diisi user
+// di Settings (disimpan lokal di mesin user, localStorage).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use tauri_plugin_dialog::DialogExt;
+
+#[derive(Debug, Serialize)]
+struct DirEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    is_file: bool,
+}
+
+/// List isi satu folder (satu level, diurutkan: folder dulu lalu file).
+/// Dipakai Explorer; folder di-expand lazy dari frontend.
+#[tauri::command]
+fn list_dir(path: String) -> Result<Vec<DirEntry>, String> {
+    let dir = Path::new(&path);
+    if !dir.is_dir() {
+        return Err(format!("Bukan folder: {path}"));
+    }
+    let mut out: Vec<DirEntry> = Vec::new();
+    let rd = fs::read_dir(dir).map_err(|e| format!("Gagal baca folder {path}: {e}"))?;
+    for ent in rd {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = ent.file_name().to_string_lossy().to_string();
+        // Sembunyikan folder sistem yang bikin Explorer berisik.
+        if name == ".git" || name == "node_modules" || name == "target" {
+            continue;
+        }
+        let p = ent.path();
+        let md = match ent.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        out.push(DirEntry {
+            name,
+            path: p.to_string_lossy().to_string(),
+            is_dir: md.is_dir(),
+            is_file: md.is_file(),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+/// Baca file sebagai teks UTF-8. File biner ditolak dengan pesan jelas
+/// (bukan tab kosong) — pelajaran dari versi iPad v0.3.1.
+#[tauri::command]
+fn read_text_file(path: String) -> Result<String, String> {
+    let bytes = fs::read(&path).map_err(|e| format!("Gagal baca file: {e}"))?;
+    if bytes.len() > 5_000_000 {
+        return Err("File terlalu besar (>5 MB), tidak dibuka di v0.1.".into());
+    }
+    // Heuristik biner sederhana: ada NUL di 8 KB pertama.
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        return Err("File biner, tidak bisa dibuka sebagai teks.".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "File bukan teks UTF-8 yang valid.".to_string())
+}
+
+#[tauri::command]
+fn write_text_file(path: String, content: String) -> Result<(), String> {
+    fs::write(&path, content).map_err(|e| format!("Gagal simpan file: {e}"))
+}
+
+/// Dialog pilih folder native Windows.
+#[tauri::command]
+fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = app.dialog().file().blocking_pick_folder();
+    Ok(picked.map(|p| p.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 9router — client OpenAI-compatible, diadaptasi dari pola
+// NineRouterService.swift di versi iPad (GET /models,
+// POST /chat/completions, header Authorization: Bearer <key>).
+// Non-streaming dulu di v0.1.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatRequest {
+    model: String,
+    messages: Vec<ChatMessage>,
+    stream: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: Option<ChatMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatResponse {
+    choices: Option<Vec<ChatChoice>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelItem {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsResponse {
+    data: Option<Vec<ModelItem>>,
+}
+
+fn trim_base(base_url: &str) -> Result<String, String> {
+    let b = base_url.trim().trim_end_matches('/');
+    if b.is_empty() {
+        return Err("Base URL 9router kosong. Isi dulu di Settings.".into());
+    }
+    if !b.starts_with("http://") && !b.starts_with("https://") {
+        return Err("Base URL harus diawali http:// atau https://".into());
+    }
+    Ok(b.to_string())
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("Gagal bikin HTTP client: {e}"))
+}
+
+/// GET {baseURL}/models — untuk mengisi model picker di Settings.
+#[tauri::command]
+async fn get_models(base_url: String, api_key: String) -> Result<Vec<String>, String> {
+    let base = trim_base(&base_url)?;
+    let client = http_client()?;
+    let mut req = client.get(format!("{base}/models"));
+    if !api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Gagal konek 9router: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "9router HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let decoded: ModelsResponse = serde_json::from_str(&body)
+        .map_err(|e| format!("Jawaban /models bukan JSON yang dikenal: {e}"))?;
+    let mut ids: Vec<String> = decoded
+        .data
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// POST {baseURL}/chat/completions — non-streaming.
+#[tauri::command]
+async fn ai_chat(
+    base_url: String,
+    api_key: String,
+    model: String,
+    messages: Vec<ChatMessage>,
+) -> Result<String, String> {
+    let base = trim_base(&base_url)?;
+    if model.trim().is_empty() {
+        return Err("Model belum dipilih. Pilih model dulu di Settings.".into());
+    }
+    let client = http_client()?;
+    let mut req = client.post(format!("{base}/chat/completions"));
+    if !api_key.trim().is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+    let resp = req
+        .json(&ChatRequest {
+            model,
+            messages,
+            stream: false,
+        })
+        .send()
+        .await
+        .map_err(|e| format!("Gagal konek 9router: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "9router HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let decoded: ChatResponse = serde_json::from_str(&body)
+        .map_err(|e| format!("Jawaban chat bukan JSON yang dikenal: {e}"))?;
+    let text = decoded
+        .choices
+        .and_then(|c| c.into_iter().next())
+        .and_then(|c| c.message)
+        .map(|m| m.content)
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        return Err("9router mengembalikan jawaban kosong.".into());
+    }
+    Ok(text)
+}
+
+/// Terminal v0.1 (basic, one-shot): jalankan satu perintah shell di folder
+/// proyek yang dibuka, kembalikan stdout+stderr gabungan.
+/// Windows: `cmd /C <perintah>` (PowerShell bisa dipanggil eksplisit:
+/// `powershell -Command ...`). Linux/macOS (dev): `sh -c`.
+/// Batas: perintah sekali jalan (bukan shell interaktif persisten),
+/// output dipotong 200 KB. `cd` ditangani frontend (ubah cwd),
+/// `clear`/`cls` juga frontend.
+#[tauri::command]
+fn run_terminal_command(command: String, cwd: Option<String>) -> Result<String, String> {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        return Ok(String::new());
+    }
+    #[cfg(target_os = "windows")]
+    let mut c = {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(cmd);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut c = {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    if let Some(dir) = cwd {
+        if Path::new(&dir).is_dir() {
+            c.current_dir(dir);
+        }
+    }
+    let out = c
+        .output()
+        .map_err(|e| format!("Gagal jalankan perintah: {e}"))?;
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.is_empty() {
+        text.push_str(&err);
+    }
+    if text.len() > 200_000 {
+        text.truncate(200_000);
+        text.push_str("\n…[output dipotong 200 KB]");
+    }
+    if text.trim().is_empty() {
+        text = format!(
+            "(perintah selesai, exit code {})",
+            out.status.code().unwrap_or(-1)
+        );
+    }
+    Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// v1: Search in Files + git branch
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct SearchMatch {
+    path: String,
+    line: usize,
+    column: usize,
+    text: String,
+}
+
+fn is_skipped_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".svn"
+            | "__pycache__"
+            | "dist"
+            | "build"
+            | ".idea"
+            | ".vscode"
+    )
+}
+
+fn search_dir(
+    dir: &Path,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    out: &mut Vec<SearchMatch>,
+    cap: usize,
+) {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    for ent in rd.flatten() {
+        if out.len() >= cap {
+            return;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        let path = ent.path();
+        let md = match ent.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if md.is_dir() {
+            if !is_skipped_dir(&name) {
+                search_dir(&path, query, case_sensitive, whole_word, out, cap);
+            }
+            continue;
+        }
+        if !md.is_file() || md.len() > 1_000_000 {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            continue; // biner
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        for (i, line) in text.lines().enumerate() {
+            if out.len() >= cap {
+                return;
+            }
+            let hay = if case_sensitive {
+                line.to_string()
+            } else {
+                line.to_lowercase()
+            };
+            let mut start = 0usize;
+            while let Some(off) = hay[start..].find(&needle) {
+                let col = start + off;
+                let ok_word = if whole_word {
+                    let before_ok = col == 0
+                        || !hay.as_bytes()[col - 1].is_ascii_alphanumeric()
+                            && hay.as_bytes()[col - 1] != b'_';
+                    let end = col + needle.len();
+                    let after_ok = end >= hay.len()
+                        || !hay.as_bytes()[end].is_ascii_alphanumeric()
+                            && hay.as_bytes()[end] != b'_';
+                    before_ok && after_ok
+                } else {
+                    true
+                };
+                if ok_word {
+                    out.push(SearchMatch {
+                        path: path.to_string_lossy().to_string(),
+                        line: i + 1,
+                        column: col + 1,
+                        text: line.trim().to_string(),
+                    });
+                    break; // satu match per baris (seperti kebanyakan editor)
+                }
+                start = col + 1;
+                if start >= hay.len() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Cari teks di semua file teks di bawah `root` (rekursif).
+/// Opsi: case sensitive, whole word. Regex TIDAK didukung di v1
+/// (sengaja — tanpa crate tambahan, substring sudah cukup).
+/// Hasil dibatasi 500 match.
+#[tauri::command]
+fn search_in_files(
+    root: String,
+    query: String,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<Vec<SearchMatch>, String> {
+    if query.trim().is_empty() {
+        return Err("Kata kunci pencarian kosong.".into());
+    }
+    let dir = Path::new(&root);
+    if !dir.is_dir() {
+        return Err(format!("Bukan folder: {root}"));
+    }
+    let mut out: Vec<SearchMatch> = Vec::new();
+    search_dir(dir, &query, case_sensitive, whole_word, &mut out, 500);
+    Ok(out)
+}
+
+/// Baca cabang git aktif dari `.git/HEAD` di folder proyek.
+/// "main" kalau tidak ada .git (fallback jujur, sama seperti versi iPad).
+#[tauri::command]
+fn get_git_branch(root: String) -> Result<String, String> {
+    let head = Path::new(&root).join(".git").join("HEAD");
+    let text = match fs::read_to_string(&head) {
+        Ok(s) => s,
+        Err(_) => return Ok("main".to_string()),
+    };
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("ref: refs/heads/") {
+        Ok(rest.to_string())
+    } else if text.len() >= 7 {
+        Ok("detached".to_string())
+    } else {
+        Ok("main".to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git — FITUR PALING PENTING (prioritas user).
+// Branch dibaca LANGSUNG dari .git/HEAD (bukan hardcode), seperti v1.4
+// versi iPad. Status + checkout memakai CLI `git` kalau tersedia;
+// kalau git tidak ter-install, branch tetap tampil (dari HEAD) dan
+// status/checkout mengembalikan pesan jelas.
+// ---------------------------------------------------------------------------
+
+/// Cari folder .git asli (tahan worktree: .git bisa berupa file
+/// "gitdir: <path>").
+fn resolve_git_dir(root: &Path) -> Option<std::path::PathBuf> {
+    let dotgit = root.join(".git");
+    if dotgit.is_dir() {
+        return Some(dotgit);
+    }
+    if let Ok(text) = fs::read_to_string(&dotgit) {
+        if let Some(dir) = text.trim().strip_prefix("gitdir:") {
+            let dir = dir.trim();
+            let p = Path::new(dir);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            };
+            if resolved.is_dir() {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+fn branch_from_head(git_dir: &Path) -> String {
+    match fs::read_to_string(git_dir.join("HEAD")) {
+        Ok(text) => {
+            let text = text.trim();
+            if let Some(rest) = text.strip_prefix("ref: refs/heads/") {
+                rest.to_string()
+            } else if text.len() >= 7 {
+                "detached".to_string()
+            } else {
+                "main".to_string()
+            }
+        }
+        Err(_) => "main".to_string(),
+    }
+}
+
+fn collect_branches(git_dir: &Path, out: &mut Vec<String>) {
+    // 1) refs/heads/** (loose refs, rekursif — nama branch boleh pakai /)
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                let path = ent.path();
+                if path.is_dir() {
+                    walk(&path, &format!("{prefix}{name}/"), out);
+                } else {
+                    out.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+    }
+    walk(&git_dir.join("refs").join("heads"), "", out);
+    // 2) packed-refs (branch yang sudah di-pack tidak ada file-nya)
+    if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
+        for line in packed.lines() {
+            if line.starts_with('#') || line.starts_with('^') {
+                continue;
+            }
+            if let Some(rest) = line.split_once(' ') {
+                if let Some(name) = rest.1.strip_prefix("refs/heads/") {
+                    let name = name.trim().to_string();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[derive(Debug, Serialize)]
+struct GitInfo {
+    branch: String,
+    branches: Vec<String>,
+    changed: Vec<String>,
+    ahead: Option<u32>,
+    behind: Option<u32>,
+    git_available: bool,
+}
+
+/// Satu panggilan untuk status bar + picker branch:
+/// branch aktif, daftar branch lokal, file berubah (porcelain),
+/// ahead/behind vs upstream (null kalau tidak ada upstream / git tidak ada).
+#[tauri::command]
+fn git_info(root: String) -> Result<GitInfo, String> {
+    let rootp = Path::new(&root);
+    let git_dir = match resolve_git_dir(rootp) {
+        Some(d) => d,
+        None => {
+            return Ok(GitInfo {
+                branch: "main".to_string(),
+                branches: vec![],
+                changed: vec![],
+                ahead: None,
+                behind: None,
+                git_available: false,
+            })
+        }
+    };
+    let branch = branch_from_head(&git_dir);
+    let mut branches = Vec::new();
+    collect_branches(&git_dir, &mut branches);
+    if branches.is_empty() {
+        branches.push(branch.clone());
+    }
+    // Status via CLI git (opsional — gagal = list kosong, bukan error).
+    let mut changed: Vec<String> = Vec::new();
+    let mut git_available = false;
+    if let Some(out) = run_git(rootp, &["status", "--porcelain=v1"]) {
+        git_available = true;
+        for line in out.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let mut path = line[3..].trim().to_string();
+            if let Some((_, new)) = path.split_once(" -> ") {
+                path = new.to_string();
+            }
+            changed.push(path);
+            if changed.len() >= 50 {
+                break;
+            }
+        }
+    } else if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        git_available = true;
+    }
+    let (ahead, behind) = match run_git(
+        rootp,
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    ) {
+        Some(out) => {
+            let parts: Vec<&str> = out.trim().split('\t').collect();
+            if parts.len() == 2 {
+                (parts[0].parse().ok(), parts[1].parse().ok())
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+    Ok(GitInfo {
+        branch,
+        branches,
+        changed,
+        ahead,
+        behind,
+        git_available,
+    })
+}
+
+/// Checkout branch lokal. Nama divalidasi ketat (cegah injeksi perintah
+/// lewat nama branch). Setelah checkout, frontend me-reload tab + Explorer.
+#[tauri::command]
+fn checkout_branch(root: String, branch: String) -> Result<String, String> {
+    let b = branch.trim();
+    if b.is_empty()
+        || b == "-"
+        || b.contains("..")
+        || b.contains(' ')
+        || b.starts_with('-')
+        || b.contains("--")
+    {
+        return Err(format!("Nama branch tidak valid: {b}"));
+    }
+    if !b
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    {
+        return Err(format!("Nama branch tidak valid: {b}"));
+    }
+    let rootp = Path::new(&root);
+    if resolve_git_dir(rootp).is_none() {
+        return Err("Folder ini bukan repo git (tidak ada .git).".into());
+    }
+    let out = std::process::Command::new("git")
+        .args(["checkout", b])
+        .current_dir(rootp)
+        .output()
+        .map_err(|e| format!("git tidak ditemukan / gagal dijalankan: {e}"))?;
+    let mut msg = String::from_utf8_lossy(&out.stdout).to_string();
+    msg.push_str(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return Err(format!("git checkout gagal: {}", msg.trim()));
+    }
+    Ok(msg.trim().to_string())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            list_dir,
+            read_text_file,
+            write_text_file,
+            pick_folder,
+            get_models,
+            ai_chat,
+            run_terminal_command,
+            search_in_files,
+            get_git_branch,
+            git_info,
+            checkout_branch
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

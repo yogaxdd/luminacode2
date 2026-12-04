@@ -1,0 +1,53 @@
+name: Build Windows Portable (LuminaCode v0.1)
+
+# v0.1 = PORTABLE, bukan installer.
+# Output: LuminaCode-windows-portable.zip berisi LuminaCode.exe (+ README).
+# User tinggal ekstrak zip lalu jalankan LuminaCode.exe langsung, tanpa install.
+# .msi / installer NSIS TIDAK dibuat di v0.1 (opsional nanti, bukan sekarang).
+# Syarat jalan di Windows 11: WebView2 (sudah bawaan Windows 11) — tanpa
+# instalasi tambahan. Frontend sudah ter-embed di dalam exe oleh Tauri.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2.0.0" --locked
+
+      # bundle.active=false di tauri.conf.json: build ini hanya menghasilkan
+      # binary portable, tanpa .msi / installer.
+      - name: Build portable exe (Tauri)
+        working-directory: src-tauri
+        run: cargo tauri build
+
+      - name: Cek exe hasil build
+        shell: pwsh
+        run: |
+          Get-ChildItem src-tauri/target/release/LuminaCode.exe | Format-List Name, Length
+
+      - name: Bungkus ZIP portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path portable | Out-Null
+          Copy-Item src-tauri/target/release/LuminaCode.exe portable/LuminaCode.exe
+          Copy-Item README.md portable/README.txt
+          Compress-Archive -Path portable/* -DestinationPath LuminaCode-windows-portable.zip -Force
+          Get-ChildItem LuminaCode-windows-portable.zip | Format-List Name, Length
+
+      - name: Upload ZIP portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuminaCode-windows-portable
+          path: LuminaCode-windows-portable.zip
+          if-no-files-found: error

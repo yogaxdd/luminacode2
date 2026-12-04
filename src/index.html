@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LuminaCode</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <!-- Activity Bar -->
+  <div id="activitybar">
+    <button class="act active" data-panel="explorer" title="Explorer">📁</button>
+    <button class="act" data-panel="ai" title="AI Chat (9router)">✦</button>
+    <button class="act" data-panel="search" title="Search in Files">🔍</button>
+    <button class="act" data-panel="outline" title="Outline">☰</button>
+    <button class="act" data-panel="settings" title="Settings">⚙️</button>
+    <div class="act-spacer"></div>
+    <button class="act" id="act-about" title="Tentang">?</button>
+  </div>
+
+  <!-- Sidebar -->
+  <div id="sidebar">
+    <div id="panel-explorer" class="panel">
+      <div class="panel-header">EXPLORER</div>
+      <div id="folder-banner"><span id="folder-name">Belum ada folder dibuka</span></div>
+      <div class="explorer-actions">
+        <button id="btn-open-folder">Buka Folder…</button>
+        <button id="btn-new-file" title="File baru di folder aktif">＋ File</button>
+      </div>
+      <div id="tree"></div>
+    </div>
+
+    <div id="panel-ai" class="panel hidden">
+      <div class="panel-header">AI CHAT — 9ROUTER</div>
+      <div id="ai-status">Belum dites. Isi Settings dulu.</div>
+      <div id="chat-log"></div>
+      <div id="ai-composer">
+        <label class="chk"><input type="checkbox" id="ai-include-file" checked> Sertakan file aktif</label>
+        <textarea id="ai-input" rows="3" placeholder="Tanya AI… (Enter = kirim, Shift+Enter = baris baru)"></textarea>
+        <div class="row">
+          <button id="btn-ai-send">Kirim</button>
+          <button id="btn-ai-apply" disabled>Apply ke Editor</button>
+          <button id="btn-ai-copy" disabled>Copy</button>
+        </div>
+        <div class="hint">Apply: sisipkan blok kode terbesar dari jawaban terakhir di kursor. Kalau tidak ada blok kode, seluruh jawaban disisipkan.</div>
+      </div>
+    </div>
+
+    <div id="panel-search" class="panel hidden">
+      <div class="panel-header">SEARCH IN FILES</div>
+      <div class="settings-body">
+        <input id="search-input" placeholder="Cari di semua file…" spellcheck="false">
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="search-case"> Aa case</label>
+          <label class="chk"><input type="checkbox" id="search-word"> ab whole word</label>
+        </div>
+        <button id="btn-search">Cari</button>
+        <div id="search-status" class="hint"></div>
+      </div>
+      <div id="search-results"></div>
+    </div>
+
+    <div id="panel-outline" class="panel hidden">
+      <div class="panel-header">OUTLINE</div>
+      <div id="outline-list"></div>
+    </div>
+
+    <div id="panel-settings" class="panel hidden">
+      <div class="panel-header">SETTINGS</div>
+      <div class="settings-body">
+        <h3>9router</h3>
+        <label>Base URL</label>
+        <input id="set-baseurl" type="text" placeholder="http://localhost:20128/v1" spellcheck="false">
+        <div class="hint">Contoh: alamat 9router kamu + <code>/v1</code>. Bukan IP publik kalau bisa — pakai Tailscale / localhost.</div>
+        <label>API Key</label>
+        <input id="set-apikey" type="password" placeholder="API key 9router (kosong = tanpa key)" spellcheck="false">
+        <label>Model</label>
+        <div class="row"><select id="set-model"><option value="">— pilih model —</option></select>
+        <button id="btn-refresh-models">↻</button></div>
+        <button id="btn-test-conn">Tes Koneksi</button>
+        <div id="set-test-result"></div>
+        <h3>Editor</h3>
+        <label class="chk"><input type="checkbox" id="set-wordwrap" checked> Word Wrap</label>
+        <label class="chk"><input type="checkbox" id="set-minimap" checked> Minimap</label>
+        <label>Ukuran font</label>
+        <select id="set-fontsize"><option>12</option><option selected>14</option><option>16</option><option>18</option></select>
+        <label>Tema editor</label>
+        <select id="set-theme"><option value="vs-dark" selected>Dark</option><option value="vs">Light</option></select>
+        <button id="btn-save-settings">Simpan Settings</button>
+        <div class="hint">Settings disimpan lokal di mesin ini (localStorage). <b>Tidak ada</b> API key / IP yang ditulis ke repo.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Editor -->
+  <div id="main">
+    <div id="tabbar"></div>
+    <div id="breadcrumbs"><span id="crumbs">Tidak ada file terbuka</span><span class="spacer"></span><button id="btn-md-preview" class="crumb-btn hidden" title="Toggle Markdown Preview">👁 Preview</button><button id="btn-split" class="crumb-btn" title="Split Editor Right">⧉ Split</button></div>
+    <div id="editor-wrap">
+      <div id="editor"></div>
+      <div id="editor-empty">
+        <h2>LuminaCode</h2>
+        <p>Clone VS Code ringan untuk Windows — Tauri 2 + Rust.</p>
+        <p>Buka folder dulu, lalu klik file di Explorer.</p>
+        <button id="btn-open-folder-2">Buka Folder…</button>
+        <p class="hint">Ctrl+Shift+P = Command Palette &nbsp;·&nbsp; Ctrl+G = Go to Line &nbsp;·&nbsp; Ctrl+S = Save</p>
+      </div>
+      <div id="editor-fallback" class="hidden"><b>Monaco gagal dimuat (butuh internet — CDN jsDelivr).</b><br>Periksa koneksi, lalu restart app. Editor memakai Monaco dari CDN, sama seperti versi iPad.</div>
+      <div id="md-preview" class="hidden"></div>
+    </div>
+    <!-- Split Editor kanan (v1): hanya tab yang BERBEDA dari tab aktif kiri -->
+    <div id="split-pane" class="hidden">
+      <div id="split-tabbar"></div>
+      <div id="split-editor-wrap">
+        <div id="editor-right"></div>
+        <div id="split-empty">Tidak ada file lain untuk ditampilkan.<br>Buka file lain dulu, lalu Split Editor.</div>
+      </div>
+    </div>
+    <!-- Terminal bawah (v0.1): shell Windows via Rust, jalan di folder proyek -->
+    <div id="terminal-panel" class="hidden">
+      <div id="terminal-header">
+        <span>TERMINAL</span>
+        <span id="term-cwd"></span>
+        <span class="spacer"></span>
+        <button id="btn-term-clear" title="Bersihkan output">Clear</button>
+        <button id="btn-term-close" title="Tutup terminal">×</button>
+      </div>
+      <div id="term-output"></div>
+      <div id="term-input-row"><span id="term-prompt">&gt;</span><input id="term-input" placeholder="ketik perintah… (↑/↓ riwayat, Ctrl+` toggle)" spellcheck="false"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Status Bar -->
+<div id="statusbar">
+  <button id="st-terminal-btn" title="Toggle Terminal (Ctrl+`)">Terminal</button>
+  <span id="st-file">Tidak ada file</span>
+  <button id="st-branch" title="Klik untuk ganti branch"> main</button>
+  <span class="spacer"></span>
+  <span id="st-model">Model: —</span>
+  <span id="st-save">Saved</span>
+  <span id="st-words"></span>
+  <span id="st-lang">Plain Text</span>
+  <span id="st-pos">Ln 1, Col 1</span>
+</div>
+
+<!-- Command Palette -->
+<div id="palette" class="overlay hidden">
+  <div class="palette-box">
+    <input id="palette-input" placeholder="Ketik perintah atau :nomor-baris (mis. :12)…" spellcheck="false">
+    <div id="palette-list"></div>
+  </div>
+</div>
+
+<!-- File History -->
+<div id="history-modal" class="overlay hidden">
+  <div class="palette-box">
+    <div class="modal-title">Riwayat File — <span id="history-filename"></span></div>
+    <div class="hint">Snapshot diambil otomatis sebelum Apply AI. Maks 10 per file, maks 100 KB per snapshot. Hanya di memori — hilang saat app ditutup.</div>
+    <div id="history-list"></div>
+    <div class="row"><button id="btn-history-close">Tutup</button></div>
+  </div>
+</div>
+
+<!-- Branch Picker -->
+<div id="branch-modal" class="overlay hidden">
+  <div class="palette-box">
+    <div class="modal-title">Git — ganti branch</div>
+    <div id="branch-status"></div>
+    <div id="branch-list"></div>
+    <div class="row"><button id="btn-branch-close">Tutup</button></div>
+  </div>
+</div>
+
+<!-- Go to Line -->
+<div id="gotoline" class="overlay hidden">
+  <div class="palette-box">
+    <div class="modal-title">Go to Line <span id="goto-range"></span></div>
+    <input id="goto-input" type="number" min="1" placeholder="Nomor baris…" spellcheck="false">
+    <div class="row"><button id="btn-goto-go">Go</button><button id="btn-goto-cancel">Batal</button></div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
+<script src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,732 @@
+/* LuminaCode v0.1 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+   Pola Monaco + AI diadaptasi dari versi iPad (monaco.html,
+   NineRouterService.swift) — ditulis ulang untuk web/Tauri, bukan copy Swift.
+   TIDAK ADA API key / IP hardcode: Settings diisi user, tersimpan lokal. */
+'use strict';
+
+// ---------- Tauri invoke ----------
+function invoke(cmd, args) {
+  if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+    return window.__TAURI__.core.invoke(cmd, args || {});
+  }
+  return Promise.reject(new Error('Bukan di dalam app Tauri — jalankan lewat `cargo tauri dev`.'));
+}
+
+// ---------- Settings (localStorage, lokal saja) ----------
+const SETTINGS_KEY = 'luminacode.settings.v1';
+const settings = Object.assign({
+  baseUrl: '', apiKey: '', model: '',
+  wordWrap: true, minimap: true, fontSize: 14, theme: 'vs-dark',
+}, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+
+// ---------- State ----------
+let rootFolder = localStorage.getItem('luminacode.rootFolder') || '';
+let tabs = [];            // {id, path, name, language, dirty, content}
+let activeTabId = null;
+let editor = null, monacoReady = false, monacoLoading = false, pendingTab = null;
+let lastAiAnswer = '';
+// v1: Split Editor, Markdown Preview, File History
+let editorRight = null, splitOpen = false, rightTabId = null;
+let previewOn = false, mdTimer = null, outlineTimer = null;
+const histByPath = new Map(); // path -> [{time, source, content}] (memori saja)
+// Git — prioritas #1: branch dari .git/HEAD, status via git CLI.
+let gitState = null; // {branch, branches, changed, ahead, behind, git_available}
+// Terminal v0.1: one-shot command, cwd = folder proyek (cd ditangani di sini).
+let termCwd = '';
+let termHistory = []; try { termHistory = JSON.parse(localStorage.getItem('luminacode.terminal.history') || '[]'); } catch (e) { termHistory = []; }
+let termHistIdx = -1;
+const chatHistory = [];   // {role, content} — dikirim ke 9router
+
+const $ = (id) => document.getElementById(id);
+const LANG_FROM_EXT = { swift: 'swift', js: 'javascript', mjs: 'javascript', ts: 'typescript', jsx: 'javascript', tsx: 'typescript', json: 'json', html: 'html', htm: 'html', css: 'css', scss: 'scss', py: 'python', md: 'markdown', markdown: 'markdown', sh: 'shell', ps1: 'powershell', xml: 'xml', yaml: 'yaml', yml: 'yaml', c: 'c', cpp: 'cpp', h: 'cpp', rs: 'rust', go: 'go', java: 'java', kt: 'kotlin', sql: 'sql', txt: 'plaintext', toml: 'ini', ini: 'ini' };
+function langFor(path) {
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  return LANG_FROM_EXT[ext] || 'plaintext';
+}
+function fileName(p) { return p.split(/[\\/]/).pop(); }
+function activeTab() { return tabs.find((t) => t.id === activeTabId) || null; }
+
+// ---------- Monaco ----------
+function initMonaco() {
+  if (typeof require === 'undefined') { $('editor-fallback').classList.remove('hidden'); return; }
+  require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs' } });
+  require(['vs/editor/editor.main'], function () {
+    editor = monaco.editor.create($('editor'), {
+      value: '', language: 'plaintext', theme: settings.theme,
+      automaticLayout: true, minimap: { enabled: settings.minimap },
+      fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
+      tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
+    });
+    monacoReady = true;
+    bindEditorChanges(editor, 'left');
+    if (splitOpen && !editorRight) ensureRightEditor();
+    if (pendingTab) { const t = pendingTab; pendingTab = null; showTab(t); }
+  }, function () { monacoLoading = false; $('editor-fallback').classList.remove('hidden'); });
+}
+function applyEditorOptions() {
+  if (!editor) return;
+  editor.updateOptions({ wordWrap: settings.wordWrap ? 'on' : 'off', minimap: { enabled: settings.minimap }, fontSize: settings.fontSize });
+  if (editorRight) editorRight.updateOptions({ wordWrap: settings.wordWrap ? 'on' : 'off', minimap: { enabled: settings.minimap }, fontSize: settings.fontSize });
+  monaco.editor.setTheme(settings.theme);
+}
+
+function bindEditorChanges(ed, pane) {
+  ed.onDidChangeModelContent(() => {
+    const tb = pane === 'left' ? activeTab() : tabs.find((x) => x.id === rightTabId);
+    if (!tb) return;
+    const v = ed.getModel().getValue();
+    tb.draft = v; tb.dirty = (v !== tb.content); renderTabs(); renderStatus();
+    if (pane === 'left') { scheduleOutline(); if (previewOn) scheduleMdPreview(); }
+  });
+  if (pane === 'left') {
+    ed.onDidChangeCursorPosition((e) => {
+      $('st-pos').textContent = 'Ln ' + e.position.lineNumber + ', Col ' + e.position.column;
+    });
+  }
+}
+function tabForPane(pane) { return pane === 'left' ? activeTab() : tabs.find((x) => x.id === rightTabId) || null; }
+function showTabInPane(tb, pane) {
+  const ed = pane === 'left' ? editor : editorRight;
+  if (!ed || !tb) return;
+  const model = ed.getModel();
+  if (model) { model.setValue(tb.draft != null ? tb.draft : tb.content); monaco.editor.setModelLanguage(model, tb.language); }
+}
+function ensureRightEditor() {
+  if (editorRight || !monacoReady) return;
+  editorRight = monaco.editor.create($('editor-right'), {
+    value: '', language: 'plaintext', theme: settings.theme,
+    automaticLayout: true, minimap: { enabled: settings.minimap },
+    fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
+    tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
+  });
+  bindEditorChanges(editorRight, 'right');
+  applyEditorOptions();
+}
+function renderSplitTabs() {
+  const bar = $('split-tabbar'); if (!bar) return; bar.innerHTML = '';
+  if (!splitOpen) return;
+  tabs.filter((x) => x.id !== activeTabId).forEach((tb) => {
+    const el = document.createElement('div');
+    el.className = 'tab' + (tb.id === rightTabId ? ' active' : '');
+    el.innerHTML = '<span>' + escapeHtml(tb.name) + '</span><span class="dirty">' + (tb.dirty ? '●' : '') + '</span>';
+    el.onclick = () => { rightTabId = tb.id; showTabInPane(tb, 'right'); renderSplitTabs(); };
+    bar.appendChild(el);
+  });
+  const close = document.createElement('div');
+  close.className = 'tab'; close.textContent = '× Tutup Split'; close.title = 'Tutup Split Editor';
+  close.onclick = closeSplit; bar.appendChild(close);
+  $('split-empty').style.display = rightTabId ? 'none' : 'flex';
+}
+function openSplit() {
+  if (!tabs.length) { alert('Buka file dulu.'); return; }
+  if (tabs.length < 2) { alert('Butuh minimal 2 file terbuka — split menampilkan file yang BERBEDA dari tab kiri.'); return; }
+  splitOpen = true;
+  $('main').classList.add('split-open');
+  $('split-pane').classList.remove('hidden');
+  ensureRightEditor();
+  if (!rightTabId || rightTabId === activeTabId) {
+    const other = tabs.find((x) => x.id !== activeTabId);
+    rightTabId = other ? other.id : null;
+  }
+  renderSplitTabs();
+  const rt = tabs.find((x) => x.id === rightTabId);
+  if (rt) showTabInPane(rt, 'right');
+}
+function closeSplit() {
+  splitOpen = false; rightTabId = null;
+  $('main').classList.remove('split-open');
+  $('split-pane').classList.add('hidden');
+}
+function toggleSplit() { splitOpen ? closeSplit() : openSplit(); }
+async function saveAllTabs() {
+  for (const tb of tabs) {
+    if (!tb.dirty) continue;
+    const v = tb.draft != null ? tb.draft : tb.content;
+    try { await invoke('write_text_file', { path: tb.path, content: v }); tb.content = v; tb.dirty = false; tb.draft = null; }
+    catch (e) { alert('Gagal simpan ' + tb.name + ':\n' + e); return; }
+  }
+  renderTabs(); renderStatus(); refreshGitInfo();
+}
+
+// ---------- Markdown Preview (v1) ----------
+function updateMdButton() {
+  const tb = activeTab();
+  $('btn-md-preview').classList.toggle('hidden', !(tb && tb.language === 'markdown'));
+  if (!(tb && tb.language === 'markdown')) { previewOn = false; $('md-preview').classList.add('hidden'); }
+}
+function scheduleMdPreview() { clearTimeout(mdTimer); mdTimer = setTimeout(updateMdPreview, 300); }
+let markedLoading = null;
+function loadMarked() {
+  if (window.marked) return Promise.resolve();
+  if (markedLoading) return markedLoading;
+  markedLoading = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js';
+    s.onload = () => res(); s.onerror = () => rej(new Error('gagal load marked.js'));
+    document.head.appendChild(s);
+  });
+  return markedLoading;
+}
+async function updateMdPreview() {
+  const tb = activeTab(); const box = $('md-preview');
+  if (!tb || !previewOn) return;
+  const txt = tb.draft != null ? tb.draft : tb.content;
+  if (!window.marked) {
+    box.textContent = 'Memuat marked.js…';
+    try { await loadMarked(); } catch (e) { box.textContent = 'marked.js gagal dimuat (butuh internet — CDN jsDelivr).'; return; }
+  }
+  try { box.innerHTML = marked.parse(txt); } catch (e) { box.textContent = 'Gagal render Markdown: ' + e; }
+}
+function toggleMdPreview() {
+  const tb = activeTab();
+  if (!tb || tb.language !== 'markdown') { alert('Preview hanya untuk file Markdown (.md).'); return; }
+  previewOn = !previewOn;
+  $('md-preview').classList.toggle('hidden', !previewOn);
+  if (previewOn) updateMdPreview();
+}
+
+// ---------- Outline (v1) ----------
+function scheduleOutline() { clearTimeout(outlineTimer); outlineTimer = setTimeout(renderOutline, 250); }
+function computeOutline(text, lang) {
+  const out = []; const lines = text.split('\n');
+  if (lang === 'markdown') {
+    lines.forEach((ln, i) => { const m = ln.match(/^(#{1,6})\s+(.+)/); if (m) out.push({ line: i + 1, kind: 'h' + m[1].length, name: m[2].trim() }); });
+    return out;
+  }
+  lines.forEach((ln, i) => {
+    let m;
+    if ((m = ln.match(/^\s*(?:export\s+)?(?:async\s+)?function\s+([\w$]+)/))) out.push({ line: i + 1, kind: 'fn', name: m[1] });
+    else if ((m = ln.match(/^\s*(?:export\s+)?class\s+([\w$]+)/))) out.push({ line: i + 1, kind: 'class', name: m[1] });
+    else if ((m = ln.match(/^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[^\s=]+)\s*=>/))) out.push({ line: i + 1, kind: 'fn', name: m[1] });
+    else if ((m = ln.match(/^\s*(?:def|class)\s+([\w$]+)/))) out.push({ line: i + 1, kind: ln.trim().startsWith('def') ? 'fn' : 'class', name: m[1] });
+    else if ((m = ln.match(/^\s*(?:pub\s+)?(fn|struct|enum|impl|trait)\s+([\w$]+)/))) out.push({ line: i + 1, kind: m[1], name: m[2] });
+  });
+  return out;
+}
+function renderOutline() {
+  const list = $('outline-list'); if (!list) return;
+  const tb = activeTab();
+  if (!tb) { list.innerHTML = '<div class="hint" style="padding:8px">Buka file dulu.</div>'; return; }
+  const txt = tb.draft != null ? tb.draft : tb.content;
+  const items = computeOutline(txt, tb.language);
+  list.innerHTML = '';
+  if (!items.length) { list.innerHTML = '<div class="hint" style="padding:8px">Tidak ada simbol di file ini.</div>'; return; }
+  items.forEach((it) => {
+    const el = document.createElement('div');
+    el.className = 'outline-item';
+    el.innerHTML = '<span class="k">' + escapeHtml(it.kind) + '</span>' + escapeHtml(it.name);
+    el.onclick = () => window.goToLine(it.line);
+    list.appendChild(el);
+  });
+}
+
+// ---------- Search in Files (v1) ----------
+async function doSearch() {
+  const q = $('search-input').value.trim();
+  if (!q) { $('search-status').textContent = 'Ketik kata kunci dulu.'; return; }
+  if (!rootFolder) { $('search-status').textContent = 'Buka folder dulu.'; return; }
+  $('search-status').textContent = 'Mencari…';
+  try {
+    const res = await invoke('search_in_files', { root: rootFolder, query: q, caseSensitive: $('search-case').checked, wholeWord: $('search-word').checked });
+    const box = $('search-results'); box.innerHTML = '';
+    $('search-status').textContent = res.length + ' hasil' + (res.length >= 500 ? ' (dibatasi 500)' : '');
+    res.forEach((m) => {
+      const el = document.createElement('div');
+      el.className = 'search-hit';
+      el.innerHTML = '<div class="f">' + escapeHtml(m.path.replace(rootFolder, '')) + ' : ' + m.line + '</div><div class="t">' + escapeHtml(m.text) + '</div>';
+      el.onclick = async () => { await openFile(m.path); window.goToLine(m.line); };
+      box.appendChild(el);
+    });
+  } catch (e) { $('search-status').textContent = 'Gagal: ' + e; }
+}
+
+// ---------- File History (v1) ----------
+function takeSnapshot(tb, source) {
+  if (!tb) return;
+  const content = tb.draft != null ? tb.draft : tb.content;
+  if (content.length > 100000) return;
+  const arr = histByPath.get(tb.path) || [];
+  arr.unshift({ time: new Date(), source, content });
+  while (arr.length > 10) arr.pop();
+  histByPath.set(tb.path, arr);
+  // RAM: total snapshot dibatasi 20 file — file terlama dibuang seluruhnya.
+  while (histByPath.size > 20) histByPath.delete(histByPath.keys().next().value);
+}
+function openHistory() {
+  const tb = activeTab();
+  if (!tb) { alert('Buka file dulu.'); return; }
+  $('history-filename').textContent = tb.name;
+  const list = $('history-list'); list.innerHTML = '';
+  const arr = histByPath.get(tb.path) || [];
+  if (!arr.length) list.innerHTML = '<div class="hint">Belum ada snapshot untuk file ini. Snapshot dibuat otomatis sebelum Apply AI.</div>';
+  arr.forEach((s) => {
+    const el = document.createElement('div');
+    el.className = 'cmd';
+    el.innerHTML = '<span>' + escapeHtml(s.time.toLocaleTimeString()) + ' · ' + escapeHtml(s.source) + ' · ' + s.content.length + ' karakter</span>';
+    const b = document.createElement('button'); b.textContent = 'Pulihkan';
+    b.onclick = () => {
+      takeSnapshot(tb, 'Sebelum pulihkan');
+      tb.draft = s.content; tb.dirty = (s.content !== tb.content);
+      showTab(tb); renderTabs(); renderStatus();
+      $('history-modal').classList.add('hidden');
+    };
+    el.appendChild(b); list.appendChild(el);
+  });
+  $('history-modal').classList.remove('hidden');
+}
+
+function showTab(t) {
+  $('editor-empty').style.display = 'none';
+  // RAM: Monaco TIDAK di-load saat startup — baru saat file pertama dibuka.
+  if (!monacoReady) { if (!monacoLoading) { monacoLoading = true; initMonaco(); } pendingTab = t; return; }
+  showTabInPane(t, 'left');
+  editor.focus();
+  $('crumbs').textContent = (rootFolder ? rootFolder + ' › ' : '') + t.path.replace(rootFolder, '').replace(/^[/\\]/, '').split(/[\\/]/).join(' › ');
+  // Aturan Split (pelajaran v1.5 versi iPad): kanan TIDAK BOLEH sama dengan kiri.
+  if (splitOpen && rightTabId === t.id) {
+    const other = tabs.find((x) => x.id !== t.id);
+    rightTabId = other ? other.id : null;
+    renderSplitTabs();
+    if (other) showTabInPane(other, 'right');
+  }
+  updateMdButton(); scheduleOutline();
+  if (previewOn) updateMdPreview();
+  renderStatus();
+}
+window.goToLine = function (line) {
+  if (!editor) return;
+  const max = editor.getModel().getLineCount();
+  line = Math.min(Math.max(1, line | 0), max);
+  editor.revealLineInCenter(line); editor.setPosition({ lineNumber: line, column: 1 }); editor.focus();
+};
+function insertTextAtCursor(text) {
+  if (!editor) return;
+  const pos = editor.getPosition();
+  editor.executeEdits('ai-apply', [{ range: new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column), text }]);
+  editor.focus();
+}
+
+// ---------- Tabs ----------
+function renderTabs() {
+  const bar = $('tabbar'); bar.innerHTML = '';
+  tabs.forEach((t) => {
+    const el = document.createElement('div');
+    el.className = 'tab' + (t.id === activeTabId ? ' active' : '');
+    el.innerHTML = '<span>' + escapeHtml(t.name) + '</span><span class="dirty">' + (t.dirty ? '●' : '') + '</span><span class="close" title="Tutup">×</span>';
+    el.onclick = (e) => {
+      if (e.target.classList.contains('close')) { closeTab(t.id); return; }
+      activeTabId = t.id; showTab(t); renderTabs();
+    };
+    bar.appendChild(el);
+  });
+  renderSplitTabs();
+}
+function escapeHtml(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+async function openFile(path) {
+  let existing = tabs.find((t) => t.path === path);
+  if (existing) { activeTabId = existing.id; showTab(existing); renderTabs(); return; }
+  let content;
+  try { content = await invoke('read_text_file', { path }); }
+  catch (e) { alert('Tidak bisa buka file:\n' + e); return; }
+  const t = { id: 'tab-' + Date.now() + '-' + Math.floor(Math.random() * 1e6), path, name: fileName(path), language: langFor(path), dirty: false, content, draft: null };
+  tabs.push(t); activeTabId = t.id; showTab(t); renderTabs(); renderStatus();
+}
+async function saveActiveTab() {
+  const t = activeTab(); if (!t || !editor) return;
+  const v = t.draft != null ? t.draft : editor.getModel().getValue();
+  try {
+    await invoke('write_text_file', { path: t.path, content: v });
+    t.content = v; t.dirty = false; t.draft = null; renderTabs(); renderStatus(); refreshGitInfo();
+  } catch (e) { alert('Gagal simpan:\n' + e); }
+}
+async function closeTab(id) {
+  const t = tabs.find((x) => x.id === id); if (!t) return;
+  if (t.dirty) {
+    const v = (t.id === activeTabId && editor) ? editor.getModel().getValue() : t.content;
+    if (v !== t.content && !confirm('Simpan perubahan di ' + t.name + ' dulu? (OK = simpan, Batal = buang)')) {
+      // buang
+    } else if (v !== t.content) {
+      try { await invoke('write_text_file', { path: t.path, content: v }); } catch (e) { alert('Gagal simpan:\n' + e); return; }
+    }
+  }
+  tabs = tabs.filter((x) => x.id !== id);
+  if (rightTabId === id) {
+    rightTabId = null;
+    if (splitOpen) {
+      const other = tabs.find((x) => x.id !== activeTabId);
+      if (other) { rightTabId = other.id; showTabInPane(other, 'right'); }
+      renderSplitTabs();
+    }
+  }
+  if (activeTabId === id) {
+    activeTabId = tabs.length ? tabs[tabs.length - 1].id : null;
+    const next = activeTab();
+    if (next) showTab(next); else { $('editor-empty').style.display = 'flex'; $('crumbs').textContent = 'Tidak ada file terbuka'; }
+  }
+  renderTabs(); renderStatus();
+}
+function renderStatus() {
+  const t = activeTab();
+  $('st-file').textContent = t ? t.name : 'Tidak ada file';
+  $('st-lang').textContent = t ? t.language : 'Plain Text';
+  $('st-model').textContent = 'Model: ' + (settings.model || '—');
+  const txt = t ? (t.draft != null ? t.draft : t.content) : '';
+  const words = txt.trim() ? txt.trim().split(/\s+/).length : 0;
+  $('st-words').textContent = t ? (words + ' kata · ' + txt.split('\n').length + ' baris · ' + txt.length + ' karakter') : '';
+  const s = $('st-save');
+  if (t) { s.textContent = t.dirty ? '● Unsaved' : '✓ Saved'; s.classList.toggle('unsaved', t.dirty); }
+  else { s.textContent = 'Saved'; s.classList.remove('unsaved'); }
+}
+
+// ---------- Git ----------
+async function refreshGitInfo() {
+  if (!rootFolder) { $('st-branch').textContent = ' —'; return; }
+  try {
+    gitState = await invoke('git_info', { root: rootFolder });
+    const b = $('st-branch');
+    const n = gitState.changed.length;
+    b.textContent = ' ' + gitState.branch + (n ? ' •' + n : '');
+    b.classList.toggle('has-changes', n > 0);
+    const ab = [];
+    if (gitState.ahead) ab.push('↑' + gitState.ahead + ' ahead');
+    if (gitState.behind) ab.push('↓' + gitState.behind + ' behind');
+    b.title = 'Branch: ' + gitState.branch
+      + (n ? '\n' + n + ' file berubah: ' + gitState.changed.slice(0, 5).join(', ') + (n > 5 ? '…' : '') : '\nTidak ada perubahan')
+      + (ab.length ? '\n' + ab.join(', ') : '')
+      + (gitState.git_available ? '' : '\n(git CLI tidak ditemukan — status dari CLI tidak tersedia)')
+      + '\nKlik untuk ganti branch';
+  } catch (e) { $('st-branch').textContent = ' ?'; $('st-branch').title = 'Gagal baca git: ' + e; }
+}
+function openBranchPicker() {
+  if (!rootFolder) { alert('Buka folder dulu.'); return; }
+  if (!gitState) { refreshGitInfo().then(openBranchPicker); return; }
+  const list = $('branch-list'); list.innerHTML = '';
+  const st = $('branch-status');
+  const n = gitState.changed.length;
+  st.textContent = 'Branch aktif: ' + gitState.branch
+    + '\n' + (n ? n + ' file berubah:\n' + gitState.changed.slice(0, 10).join('\n') + (n > 10 ? '\n…' : '') : 'Tidak ada perubahan.')
+    + ((gitState.ahead || gitState.behind) ? '\n' + (gitState.ahead ? '↑' + gitState.ahead + ' ahead ' : '') + (gitState.behind ? '↓' + gitState.behind + ' behind' : '') : '')
+    + (gitState.git_available ? '' : '\n(git CLI tidak ditemukan — checkout butuh git.)');
+  if (!gitState.branches.length) { list.innerHTML = '<div class="cmd">Tidak ada branch lokal (bukan repo git?)</div>'; }
+  gitState.branches.forEach((br) => {
+    const el = document.createElement('div');
+    el.className = 'cmd' + (br === gitState.branch ? ' current' : '');
+    el.textContent = (br === gitState.branch ? '● ' : '') + br;
+    el.onclick = async () => { await doCheckout(br); };
+    list.appendChild(el);
+  });
+  $('branch-modal').classList.remove('hidden');
+}
+async function doCheckout(br) {
+  if (br === gitState.branch) { $('branch-modal').classList.add('hidden'); return; }
+  if (tabs.some((x) => x.dirty) && !confirm('Ada tab belum disimpan. Checkout akan me-reload semua tab dari disk dan perubahan belum disimpan akan hilang. Lanjut?')) return;
+  try {
+    await invoke('checkout_branch', { root: rootFolder, branch: br });
+    $('branch-modal').classList.add('hidden');
+    await reloadAllTabsFromDisk();
+    await refreshGitInfo();
+  } catch (e) { alert('Checkout gagal:\n' + e); }
+}
+async function reloadAllTabsFromDisk() {
+  for (const tb of tabs) {
+    try { const c = await invoke('read_text_file', { path: tb.path }); tb.content = c; tb.draft = null; tb.dirty = false; }
+    catch (e) { /* file mungkin dihapus di branch baru — biarkan tab apa adanya */ }
+  }
+  const t = activeTab();
+  if (t) showTab(t);
+  renderTabs(); renderStatus();
+  if (rootFolder) { const tree = $('tree'); tree.innerHTML = ''; await loadTree(tree, rootFolder, 0); }
+}
+
+// ---------- Explorer ----------
+async function loadTree(container, path, depth) {
+  let entries;
+  try { entries = await invoke('list_dir', { path }); }
+  catch (e) { container.innerHTML = '<div class="tree-item">Gagal baca folder: ' + escapeHtml(String(e)) + '</div>'; return; }
+  entries.forEach((en) => {
+    const el = document.createElement('div');
+    el.className = 'tree-item ' + (en.is_dir ? 'dir' : 'file');
+    el.textContent = (en.is_dir ? '▸ ' : '  ') + en.name;
+    el.title = en.path;
+    el.onclick = async () => {
+      if (en.is_dir) {
+        const kids = el.nextSibling;
+        if (kids && kids.classList && kids.classList.contains('tree-children')) { kids.remove(); el.textContent = '▸ ' + en.name; return; }
+        el.textContent = '▾ ' + en.name;
+        const wrap = document.createElement('div'); wrap.className = 'tree-children';
+        el.after(wrap); await loadTree(wrap, en.path, depth + 1);
+      } else { document.querySelectorAll('.tree-item.file.active').forEach((x) => x.classList.remove('active')); el.classList.add('active'); openFile(en.path); }
+    };
+    container.appendChild(el);
+  });
+}
+async function setRootFolder(path) {
+  rootFolder = path; localStorage.setItem('luminacode.rootFolder', path);
+  termCwd = path; updateTermPrompt(); refreshGitInfo();
+  $('folder-name').textContent = path;
+  const tree = $('tree'); tree.innerHTML = '';
+  await loadTree(tree, path, 0);
+}
+async function openFolderFlow() {
+  try {
+    const picked = await invoke('pick_folder');
+    if (picked) { setRootFolder(picked); return; }
+  } catch (e) { /* fallback ke input manual */ }
+  const manual = prompt('Path folder proyek (mis. C:\\Users\\Yoga\\project):', rootFolder || '');
+  if (manual) setRootFolder(manual.trim());
+}
+
+// ---------- Command Palette + Go to Line ----------
+const COMMANDS = [
+  { id: 'save', label: 'Simpan File (Ctrl+S)', run: saveActiveTab },
+  { id: 'open-folder', label: 'Buka Folder…', run: openFolderFlow },
+  { id: 'goto', label: 'Go to Line… (Ctrl+G)', run: openGoToLine },
+  { id: 'wrap', label: 'Toggle Word Wrap', run: () => { settings.wordWrap = !settings.wordWrap; saveSettings(); applyEditorOptions(); syncSettingsForm(); } },
+  { id: 'minimap', label: 'Toggle Minimap', run: () => { settings.minimap = !settings.minimap; saveSettings(); applyEditorOptions(); syncSettingsForm(); } },
+  { id: 'theme', label: 'Ganti Tema Editor (Dark/Light)', run: () => { settings.theme = settings.theme === 'vs-dark' ? 'vs' : 'vs-dark'; saveSettings(); applyEditorOptions(); syncSettingsForm(); } },
+  { id: 'format', label: 'Format Document', run: () => { if (editor) editor.getAction('editor.action.formatDocument')?.run(); } },
+  { id: 'new-file', label: 'File Baru (di folder aktif)', run: createNewFile },
+  { id: 'ai', label: 'Buka Panel AI', run: () => showPanel('ai') },
+  { id: 'terminal', label: 'Toggle Terminal (Ctrl+`)', run: toggleTerminal },
+  { id: 'settings', label: 'Buka Settings', run: () => showPanel('settings') },
+  { id: 'split', label: 'Split Editor Right', run: toggleSplit },
+  { id: 'mdpreview', label: 'Toggle Markdown Preview', run: toggleMdPreview },
+  { id: 'history', label: 'Lihat Riwayat File', run: openHistory },
+  { id: 'saveall', label: 'Simpan Semua File', run: saveAllTabs },
+  { id: 'searchfiles', label: 'Cari di File…', run: () => { showPanel('search'); $('search-input').focus(); } },
+];
+function openPalette() {
+  $('palette').classList.remove('hidden');
+  const input = $('palette-input'); input.value = ''; renderPaletteList('');
+  input.focus();
+}
+function renderPaletteList(q) {
+  const list = $('palette-list'); list.innerHTML = '';
+  const query = q.trim().toLowerCase();
+  const items = COMMANDS.filter((c) => !query || c.label.toLowerCase().includes(query.replace(/^>/, '').trim()));
+  items.forEach((c, i) => {
+    const el = document.createElement('div');
+    el.className = 'cmd' + (i === 0 ? ' sel' : ''); el.textContent = c.label;
+    el.onclick = () => { closePalette(); c.run(); };
+    list.appendChild(el);
+  });
+  list._items = items;
+}
+function closePalette() { $('palette').classList.add('hidden'); if (editor) editor.focus(); }
+function openGoToLine() {
+  if (!activeTab()) { alert('Buka file dulu.'); return; }
+  const max = editor ? editor.getModel().getLineCount() : 1;
+  $('goto-range').textContent = '(dari 1–' + max + ' baris)';
+  $('gotoline').classList.remove('hidden');
+  const input = $('goto-input'); input.value = ''; input.max = max; input.focus();
+}
+function closeGoToLine() { $('gotoline').classList.add('hidden'); if (editor) editor.focus(); }
+async function createNewFile() {
+  if (!rootFolder) { alert('Buka folder dulu.'); return; }
+  const name = prompt('Nama file baru:', 'baru.txt'); if (!name) return;
+  const path = rootFolder.replace(/[\\/]$/, '') + '\\' + name;
+  try { await invoke('write_text_file', { path, content: '' }); openFile(path); setRootFolder(rootFolder); }
+  catch (e) { alert('Gagal buat file:\n' + e); }
+}
+
+// ---------- Panel switching ----------
+function showPanel(name) {
+  document.querySelectorAll('.act[data-panel]').forEach((b) => b.classList.toggle('active', b.dataset.panel === name));
+  ['explorer', 'ai', 'settings', 'search', 'outline'].forEach((p) => $('panel-' + p).classList.toggle('hidden', p !== name));
+}
+document.querySelectorAll('.act[data-panel]').forEach((b) => b.onclick = () => showPanel(b.dataset.panel));
+$('act-about').onclick = () => alert('LuminaCode v0.1\n\nClone VS Code ringan untuk Windows (Tauri 2 + Rust).');
+
+// ---------- Settings form ----------
+function syncSettingsForm() {
+  $('set-baseurl').value = settings.baseUrl;
+  $('set-apikey').value = settings.apiKey;
+  $('set-wordwrap').checked = settings.wordWrap;
+  $('set-minimap').checked = settings.minimap;
+  $('set-fontsize').value = String(settings.fontSize);
+  $('set-theme').value = settings.theme;
+  const sel = $('set-model');
+  if (settings.model && ![...sel.options].some((o) => o.value === settings.model)) {
+    const o = document.createElement('option'); o.value = settings.model; o.textContent = settings.model; sel.appendChild(o);
+  }
+  sel.value = settings.model || '';
+  renderStatus();
+}
+function readSettingsForm() {
+  settings.baseUrl = $('set-baseurl').value.trim();
+  settings.apiKey = $('set-apikey').value;
+  settings.model = $('set-model').value;
+  settings.wordWrap = $('set-wordwrap').checked;
+  settings.minimap = $('set-minimap').checked;
+  settings.fontSize = parseInt($('set-fontsize').value, 10) || 14;
+  settings.theme = $('set-theme').value;
+  saveSettings(); applyEditorOptions(); renderStatus();
+}
+async function refreshModels() {
+  readSettingsForm();
+  const out = $('set-test-result'); out.textContent = 'Menghubungi 9router…';
+  try {
+    const models = await invoke('get_models', { baseUrl: settings.baseUrl, apiKey: settings.apiKey });
+    const sel = $('set-model'); sel.innerHTML = '';
+    if (!models.length) { out.textContent = 'Konek OK, tapi daftar model kosong.'; return; }
+    models.forEach((m) => { const o = document.createElement('option'); o.value = m; o.textContent = m; sel.appendChild(o); });
+    if (settings.model && models.includes(settings.model)) sel.value = settings.model;
+    else { settings.model = models[0]; sel.value = models[0]; saveSettings(); }
+    out.textContent = '✓ Konek OK — ' + models.length + ' model ditemukan.';
+    $('ai-status').textContent = 'Terhubung: ' + models.length + ' model. Model aktif: ' + settings.model;
+    renderStatus();
+  } catch (e) { out.textContent = '✗ Gagal: ' + e; }
+}
+
+// ---------- AI Chat ----------
+function addChatMsg(role, text, isErr) {
+  const log = $('chat-log');
+  const el = document.createElement('div');
+  el.className = 'chat-msg ' + (role === 'user' ? 'user' : 'ai') + (isErr ? ' err' : '');
+  el.textContent = text; log.appendChild(el);
+  // RAM: DOM log dibatasi 100 pesan terakhir — pesan lama dibuang dari DOM.
+  while (log.children.length > 100) log.removeChild(log.firstChild);
+  log.scrollTop = log.scrollHeight;
+}
+function trimChatHistory() {
+  // RAM: history AI yang dikirim ke 9router dibatasi 20 pesan terakhir.
+  // Tanpa batas, chat panjang = memori + token membengkak tanpa henti.
+  while (chatHistory.length > 20) chatHistory.shift();
+}
+function largestCodeBlock(text) {
+  const blocks = [...text.matchAll(/```(?:\w*\n)?([\s\S]*?)```/g)].map((m) => m[1]);
+  if (!blocks.length) return null;
+  return blocks.sort((a, b) => b.length - a.length)[0];
+}
+async function sendAi() {
+  const input = $('ai-input'); const q = input.value.trim(); if (!q) return;
+  if (!settings.baseUrl || !settings.model) { addChatMsg('ai', 'Isi Base URL + pilih Model dulu di Settings, lalu Tes Koneksi.', true); showPanel('settings'); return; }
+  input.value = '';
+  let full = q;
+  const t = activeTab();
+  if ($('ai-include-file').checked && t && editor) {
+    full = 'File aktif: ' + t.name + ' (' + t.language + ')\n```' + t.language + '\n' + editor.getModel().getValue() + '\n```\n\nPertanyaan: ' + q;
+  }
+  chatHistory.push({ role: 'user', content: full }); trimChatHistory();
+  addChatMsg('user', q);
+  $('btn-ai-send').disabled = true;
+  try {
+    const answer = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: chatHistory.slice(-10) });
+    chatHistory.push({ role: 'assistant', content: answer }); trimChatHistory();
+    lastAiAnswer = answer;
+    addChatMsg('ai', answer);
+    $('btn-ai-apply').disabled = false; $('btn-ai-copy').disabled = false;
+  } catch (e) { addChatMsg('ai', 'Gagal: ' + e, true); }
+  $('btn-ai-send').disabled = false;
+}
+
+// ---------- Terminal ----------
+function updateTermPrompt() {
+  $('term-cwd').textContent = termCwd || '(belum ada folder — perintah jalan di cwd app)';
+  $('term-prompt').textContent = (termCwd ? termCwd : 'LuminaCode') + '>';
+}
+function toggleTerminal() {
+  const panel = $('terminal-panel');
+  panel.classList.toggle('hidden');
+  if (!panel.classList.contains('hidden')) $('term-input').focus();
+}
+function termPrint(text) {
+  const out = $('term-output');
+  out.textContent += text + (text.endsWith('\n') ? '' : '\n');
+  // RAM: buffer terminal dibatasi 200 KB — output lama dipotong, bukan menumpuk.
+  if (out.textContent.length > 200000) {
+    const cut = out.textContent.slice(-150000);
+    const nl = cut.indexOf('\n');
+    out.textContent = '…[output lama dipotong — buffer terminal dibatasi 200 KB]\n' + (nl >= 0 ? cut.slice(nl + 1) : cut);
+  }
+  out.scrollTop = out.scrollHeight;
+}
+async function runTermCommand(raw) {
+  const cmd = raw.trim(); if (!cmd) return;
+  termHistory.push(cmd); if (termHistory.length > 50) termHistory.shift();
+  try { localStorage.setItem('luminacode.terminal.history', JSON.stringify(termHistory)); } catch (e) {}
+  termHistIdx = termHistory.length;
+  termPrint('$ ' + cmd);
+  // cd persisten (one-shot tidak bisa): ubah cwd terminal.
+  const cd = cmd.match(/^cd\s+(.+)$/i);
+  if (cd) {
+    let target = cd[1].trim().replace(/^["']|["']$/g, '');
+    if (target === '..') { termCwd = termCwd.replace(/[/\\][^/\\]+$/, '') || termCwd; }
+    else if (!/^[A-Za-z]:/.test(target) && !target.startsWith('/') && !target.startsWith('\\')) {
+      target = (termCwd ? termCwd.replace(/[/\\]$/, '') + '\\' : '') + target;
+    } else { termCwd = target; }
+    if (/^[A-Za-z]:/.test(target) || target.startsWith('/')) termCwd = target;
+    updateTermPrompt(); return;
+  }
+  if (cmd.toLowerCase() === 'clear' || cmd.toLowerCase() === 'cls') { $('term-output').textContent = ''; return; }
+  try {
+    const out = await invoke('run_terminal_command', { command: cmd, cwd: termCwd || null });
+    termPrint(out); refreshGitInfo();
+  } catch (e) { termPrint('Gagal: ' + e); }
+}
+
+// ---------- Wire up ----------
+$('btn-open-folder').onclick = openFolderFlow;
+$('btn-open-folder-2').onclick = openFolderFlow;
+$('btn-new-file').onclick = createNewFile;
+$('btn-save-settings').onclick = () => { readSettingsForm(); $('set-test-result').textContent = '✓ Settings tersimpan lokal.'; };
+$('btn-refresh-models').onclick = refreshModels;
+$('btn-test-conn').onclick = refreshModels;
+$('btn-ai-send').onclick = sendAi;
+$('btn-split').onclick = toggleSplit;
+$('btn-md-preview').onclick = toggleMdPreview;
+$('btn-search').onclick = doSearch;
+$('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+$('btn-history-close').onclick = () => $('history-modal').classList.add('hidden');
+$('history-modal').addEventListener('click', (e) => { if (e.target.id === 'history-modal') $('history-modal').classList.add('hidden'); });
+$('st-terminal-btn').onclick = toggleTerminal;
+$('st-branch').onclick = openBranchPicker;
+$('btn-branch-close').onclick = () => $('branch-modal').classList.add('hidden');
+$('branch-modal').addEventListener('click', (e) => { if (e.target.id === 'branch-modal') $('branch-modal').classList.add('hidden'); });
+$('btn-term-close').onclick = toggleTerminal;
+$('btn-term-clear').onclick = () => { $('term-output').textContent = ''; };
+$('term-input').addEventListener('keydown', async (e) => {
+  if (e.key === 'Enter') { const v = e.target.value; e.target.value = ''; await runTermCommand(v); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); if (termHistory.length) { termHistIdx = Math.max(0, termHistIdx - 1); e.target.value = termHistory[termHistIdx] || ''; } }
+  else if (e.key === 'ArrowDown') { e.preventDefault(); termHistIdx = Math.min(termHistory.length, termHistIdx + 1); e.target.value = termHistory[termHistIdx] || ''; }
+});
+$('btn-ai-apply').onclick = () => {
+  if (!lastAiAnswer) return;
+  takeSnapshot(activeTab(), 'Apply AI');
+  const code = largestCodeBlock(lastAiAnswer);
+  insertTextAtCursor(code !== null ? code : lastAiAnswer);
+};
+$('btn-ai-copy').onclick = () => { if (lastAiAnswer) navigator.clipboard.writeText(lastAiAnswer); };
+$('ai-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendAi(); } });
+$('palette-input').addEventListener('input', (e) => renderPaletteList(e.target.value));
+$('palette-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closePalette();
+  if (e.key === 'Enter') {
+    const v = e.target.value.trim();
+    if (v.startsWith(':')) { const n = parseInt(v.slice(1), 10); closePalette(); if (!isNaN(n)) window.goToLine(n); return; }
+    const items = $('palette-list')._items || [];
+    if (items[0]) { closePalette(); items[0].run(); }
+  }
+});
+$('palette').addEventListener('click', (e) => { if (e.target.id === 'palette') closePalette(); });
+$('btn-goto-go').onclick = () => { const n = parseInt($('goto-input').value, 10); closeGoToLine(); if (!isNaN(n)) window.goToLine(n); };
+$('btn-goto-cancel').onclick = closeGoToLine;
+$('goto-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-goto-go').click(); if (e.key === 'Escape') closeGoToLine(); });
+
+document.addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openPalette(); }
+  else if (mod && (e.key === 'g' || e.key === 'G')) { e.preventDefault(); openGoToLine(); }
+  else if (mod && (e.key === 's' || e.key === 'S')) { e.preventDefault(); saveActiveTab(); }
+  else if (mod && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); openPalette(); }
+  else if (e.key === '`' && e.ctrlKey) { e.preventDefault(); toggleTerminal(); }
+});
+
+// ---------- Init ----------
+syncSettingsForm();
+// initMonaco() TIDAK dipanggil di sini — lazy saat file pertama dibuka (hemat RAM startup).
+if (rootFolder) { termCwd = rootFolder; setRootFolder(rootFolder); }
+updateTermPrompt();
+if (!settings.baseUrl) $('ai-status').textContent = 'Isi Base URL + API key 9router di Settings dulu.';
