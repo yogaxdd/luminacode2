@@ -1,4 +1,4 @@
-name: Build Windows Portable (LuminaCode v0.1)
+name: Build Windows Portable (LuminaCode v1.1)
 
 # v0.1 = PORTABLE, bukan installer.
 # Output: LuminaCode-windows-portable.zip berisi LuminaCode.exe (+ README).

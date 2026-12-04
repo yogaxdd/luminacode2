@@ -14,10 +14,23 @@ function invoke(cmd, args) {
 
 // ---------- Settings (localStorage, lokal saja) ----------
 const SETTINGS_KEY = 'luminacode.settings.v1';
+// Model AI HANYA 6 model CodePad (AISettings.swift gptModels) — picker TIDAK
+// mengikuti GET /models. GET /models cuma untuk Tes Koneksi.
+const GPT_MODELS = [
+  { id: 'cx/gpt-5.6-sol', name: 'GPT 5.6 Sol' },
+  { id: 'cx/gpt-6-sol', name: 'GPT 6 Sol' },
+  { id: 'cx/gpt-6-astra', name: 'GPT 6 Astra' },
+  { id: 'cx/gpt-6.1-sol', name: 'GPT 6.1 Sol' },
+  { id: 'cx/gpt-6.2-astra', name: 'GPT 6.2 Astra' },
+  { id: 'cx/gpt-6.2-sol', name: 'GPT 6.2 Sol' },
+];
+const DEFAULT_MODEL = 'cx/gpt-6-sol';
+function modelName(id) { const m = GPT_MODELS.find((x) => x.id === id); return m ? m.name : (id || '-'); }
 const settings = Object.assign({
-  baseUrl: '', apiKey: '', model: '',
+  baseUrl: '', apiKey: '', model: DEFAULT_MODEL,
   wordWrap: true, minimap: true, fontSize: 14, theme: 'vs-dark',
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+if (!GPT_MODELS.some((m) => m.id === settings.model)) settings.model = DEFAULT_MODEL;
 function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
 
 // ---------- State ----------
@@ -32,10 +45,9 @@ let previewOn = false, mdTimer = null, outlineTimer = null;
 const histByPath = new Map(); // path -> [{time, source, content}] (memori saja)
 // Git — prioritas #1: branch dari .git/HEAD, status via git CLI.
 let gitState = null; // {branch, branches, changed, ahead, behind, git_available}
-// Terminal v0.1: one-shot command, cwd = folder proyek (cd ditangani di sini).
-let termCwd = '';
-let termHistory = []; try { termHistory = JSON.parse(localStorage.getItem('luminacode.terminal.history') || '[]'); } catch (e) { termHistory = []; }
-let termHistIdx = -1;
+// Terminal v1.1: PTY interaktif persisten (portable-pty/ConPTY) + xterm.js.
+// Riwayat perintah ditangani shell-nya sendiri (PSReadLine PowerShell).
+let termStarted = false, xterm = null, xtermLoading = null, termUnlisten = null, termExited = false;
 const chatHistory = [];   // {role, content} — dikirim ke 9router
 
 const $ = (id) => document.getElementById(id);
@@ -371,33 +383,34 @@ function renderStatus() {
   const t = activeTab();
   $('st-file').textContent = t ? t.name : 'Tidak ada file';
   $('st-lang').textContent = t ? t.language : 'Plain Text';
-  $('st-model').textContent = 'Model: ' + (settings.model || '—');
+  $('st-model').textContent = 'Model: ' + modelName(settings.model);
   const txt = t ? (t.draft != null ? t.draft : t.content) : '';
   const words = txt.trim() ? txt.trim().split(/\s+/).length : 0;
   $('st-words').textContent = t ? (words + ' kata · ' + txt.split('\n').length + ' baris · ' + txt.length + ' karakter') : '';
   const s = $('st-save');
-  if (t) { s.textContent = t.dirty ? '● Unsaved' : '✓ Saved'; s.classList.toggle('unsaved', t.dirty); }
+  if (t) { s.textContent = t.dirty ? 'Unsaved' : 'Saved'; s.classList.toggle('unsaved', t.dirty); }
   else { s.textContent = 'Saved'; s.classList.remove('unsaved'); }
 }
 
 // ---------- Git ----------
 async function refreshGitInfo() {
-  if (!rootFolder) { $('st-branch').textContent = ' —'; return; }
+  if (!rootFolder) { $('st-branch-text').textContent = '-'; return; }
   try {
     gitState = await invoke('git_info', { root: rootFolder });
     const b = $('st-branch');
     const n = gitState.changed.length;
-    b.textContent = ' ' + gitState.branch + (n ? ' •' + n : '');
+    $('st-branch-text').textContent = gitState.branch + (n ? ' +' + n : '');
     b.classList.toggle('has-changes', n > 0);
     const ab = [];
-    if (gitState.ahead) ab.push('↑' + gitState.ahead + ' ahead');
-    if (gitState.behind) ab.push('↓' + gitState.behind + ' behind');
+    if (gitState.ahead) ab.push(gitState.ahead + ' ahead');
+    if (gitState.behind) ab.push(gitState.behind + ' behind');
     b.title = 'Branch: ' + gitState.branch
       + (n ? '\n' + n + ' file berubah: ' + gitState.changed.slice(0, 5).join(', ') + (n > 5 ? '…' : '') : '\nTidak ada perubahan')
       + (ab.length ? '\n' + ab.join(', ') : '')
       + (gitState.git_available ? '' : '\n(git CLI tidak ditemukan — status dari CLI tidak tersedia)')
       + '\nKlik untuk ganti branch';
-  } catch (e) { $('st-branch').textContent = ' ?'; $('st-branch').title = 'Gagal baca git: ' + e; }
+  } catch (e) { $('st-branch-text').textContent = '?'; $('st-branch').title = 'Gagal baca git: ' + e; }
+  renderScm();
 }
 function openBranchPicker() {
   if (!rootFolder) { alert('Buka folder dulu.'); return; }
@@ -407,7 +420,7 @@ function openBranchPicker() {
   const n = gitState.changed.length;
   st.textContent = 'Branch aktif: ' + gitState.branch
     + '\n' + (n ? n + ' file berubah:\n' + gitState.changed.slice(0, 10).join('\n') + (n > 10 ? '\n…' : '') : 'Tidak ada perubahan.')
-    + ((gitState.ahead || gitState.behind) ? '\n' + (gitState.ahead ? '↑' + gitState.ahead + ' ahead ' : '') + (gitState.behind ? '↓' + gitState.behind + ' behind' : '') : '')
+    + ((gitState.ahead || gitState.behind) ? '\n' + (gitState.ahead ? gitState.ahead + ' ahead ' : '') + (gitState.behind ? gitState.behind + ' behind' : '') : '')
     + (gitState.git_available ? '' : '\n(git CLI tidak ditemukan — checkout butuh git.)');
   if (!gitState.branches.length) { list.innerHTML = '<div class="cmd">Tidak ada branch lokal (bukan repo git?)</div>'; }
   gitState.branches.forEach((br) => {
@@ -464,18 +477,20 @@ async function loadTree(container, path, depth) {
 }
 async function setRootFolder(path) {
   rootFolder = path; localStorage.setItem('luminacode.rootFolder', path);
-  termCwd = path; updateTermPrompt(); refreshGitInfo();
+  refreshGitInfo();
+  if (termStarted && xterm) termWrite('cd "' + path.replace(/"/g, '') + '"\r');
   $('folder-name').textContent = path;
   const tree = $('tree'); tree.innerHTML = '';
   await loadTree(tree, path, 0);
 }
 async function openFolderFlow() {
+  // Buka folder HARUS pakai dialog native (pick_folder) — jangan pernah
+  // suruh user ketik path manual.
   try {
     const picked = await invoke('pick_folder');
-    if (picked) { setRootFolder(picked); return; }
-  } catch (e) { /* fallback ke input manual */ }
-  const manual = prompt('Path folder proyek (mis. C:\\Users\\Yoga\\project):', rootFolder || '');
-  if (manual) setRootFolder(manual.trim());
+    if (picked) setRootFolder(picked);
+    // Dibatalkan = diam saja, jangan prompt apa pun.
+  } catch (e) { logOutput('Gagal buka dialog folder: ' + e); }
 }
 
 // ---------- Command Palette + Go to Line ----------
@@ -489,6 +504,10 @@ const COMMANDS = [
   { id: 'format', label: 'Format Document', run: () => { if (editor) editor.getAction('editor.action.formatDocument')?.run(); } },
   { id: 'new-file', label: 'File Baru (di folder aktif)', run: createNewFile },
   { id: 'ai', label: 'Buka Panel AI', run: () => showPanel('ai') },
+  { id: 'scm', label: 'Buka Panel Source Control', run: () => showPanel('scm') },
+  { id: 'commit', label: 'Git Commit (dari kotak Message)', run: doCommit },
+  { id: 'runfile', label: 'Run File Aktif', run: runActiveFile },
+  { id: 'termrestart', label: 'Restart Terminal', run: restartTerminal },
   { id: 'terminal', label: 'Toggle Terminal (Ctrl+`)', run: toggleTerminal },
   { id: 'settings', label: 'Buka Settings', run: () => showPanel('settings') },
   { id: 'split', label: 'Split Editor Right', run: toggleSplit },
@@ -532,14 +551,28 @@ async function createNewFile() {
 }
 
 // ---------- Panel switching ----------
+const LEFT_PANELS = ['explorer', 'search', 'scm', 'run', 'extensions', 'account', 'settings'];
 function showPanel(name) {
+  if (name === 'ai') { toggleSecondary(true); return; }
   document.querySelectorAll('.act[data-panel]').forEach((b) => b.classList.toggle('active', b.dataset.panel === name));
-  ['explorer', 'ai', 'settings', 'search', 'outline'].forEach((p) => $('panel-' + p).classList.toggle('hidden', p !== name));
+  LEFT_PANELS.forEach((pn) => { const el = $('panel-' + pn); if (el) el.classList.toggle('hidden', pn !== name); });
+  if (name === 'scm') renderScm();
+  if (name === 'extensions') renderExtensions();
 }
 document.querySelectorAll('.act[data-panel]').forEach((b) => b.onclick = () => showPanel(b.dataset.panel));
-$('act-about').onclick = () => alert('LuminaCode v0.1\n\nClone VS Code ringan untuk Windows (Tauri 2 + Rust).');
+function toggleSecondary(show) {
+  const sb = $('secondary-sidebar');
+  const want = typeof show === 'boolean' ? show : sb.classList.contains('hidden');
+  sb.classList.toggle('hidden', !want);
+  if (want) { const inp = $('ai-input'); if (inp) inp.focus(); }
+}
 
 // ---------- Settings form ----------
+function fillModelSelect(sel) {
+  sel.innerHTML = '';
+  GPT_MODELS.forEach((m) => { const o = document.createElement('option'); o.value = m.id; o.textContent = m.name; sel.appendChild(o); });
+  sel.value = settings.model;
+}
 function syncSettingsForm() {
   $('set-baseurl').value = settings.baseUrl;
   $('set-apikey').value = settings.apiKey;
@@ -547,11 +580,8 @@ function syncSettingsForm() {
   $('set-minimap').checked = settings.minimap;
   $('set-fontsize').value = String(settings.fontSize);
   $('set-theme').value = settings.theme;
-  const sel = $('set-model');
-  if (settings.model && ![...sel.options].some((o) => o.value === settings.model)) {
-    const o = document.createElement('option'); o.value = settings.model; o.textContent = settings.model; sel.appendChild(o);
-  }
-  sel.value = settings.model || '';
+  fillModelSelect($('set-model'));
+  fillModelSelect($('ai-model'));
   renderStatus();
 }
 function readSettingsForm() {
@@ -565,19 +595,16 @@ function readSettingsForm() {
   saveSettings(); applyEditorOptions(); renderStatus();
 }
 async function refreshModels() {
+  // v1.1: ini TES KONEKSI saja. Picker model tetap 6 model CodePad —
+  // daftar dari GET /models TIDAK dipakai untuk picker.
   readSettingsForm();
-  const out = $('set-test-result'); out.textContent = 'Menghubungi 9router…';
+  const out = $('set-test-result'); out.textContent = 'Menghubungi 9router...';
   try {
     const models = await invoke('get_models', { baseUrl: settings.baseUrl, apiKey: settings.apiKey });
-    const sel = $('set-model'); sel.innerHTML = '';
-    if (!models.length) { out.textContent = 'Konek OK, tapi daftar model kosong.'; return; }
-    models.forEach((m) => { const o = document.createElement('option'); o.value = m; o.textContent = m; sel.appendChild(o); });
-    if (settings.model && models.includes(settings.model)) sel.value = settings.model;
-    else { settings.model = models[0]; sel.value = models[0]; saveSettings(); }
-    out.textContent = '✓ Konek OK — ' + models.length + ' model ditemukan.';
-    $('ai-status').textContent = 'Terhubung: ' + models.length + ' model. Model aktif: ' + settings.model;
+    out.textContent = 'Koneksi OK — ' + models.length + ' model tersedia di 9router. Picker tetap 6 model CodePad.';
+    $('ai-status').textContent = 'Terhubung. Model aktif: ' + modelName(settings.model);
     renderStatus();
-  } catch (e) { out.textContent = '✗ Gagal: ' + e; }
+  } catch (e) { out.textContent = 'Gagal: ' + e; }
 }
 
 // ---------- AI Chat ----------
@@ -622,61 +649,175 @@ async function sendAi() {
   $('btn-ai-send').disabled = false;
 }
 
-// ---------- Terminal ----------
-function updateTermPrompt() {
-  $('term-cwd').textContent = termCwd || '(belum ada folder — perintah jalan di cwd app)';
-  $('term-prompt').textContent = (termCwd ? termCwd : 'LuminaCode') + '>';
+// ---------- Terminal v1.1 — xterm.js + PTY persisten ----------
+// xterm.js di-load LAZY dari CDN (bukan saat startup, hemat RAM) saat
+// panel terminal pertama kali dibuka. Shell PowerShell hidup terus di
+// Rust (portable-pty/ConPTY); output masuk lewat event `term-output`.
+function loadXterm() {
+  if (window.Terminal) return Promise.resolve();
+  if (xtermLoading) return xtermLoading;
+  xtermLoading = new Promise((res, rej) => {
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css';
+    document.head.appendChild(css);
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js';
+    s.onload = () => res(); s.onerror = () => rej(new Error('gagal load xterm.js (butuh internet — CDN jsDelivr)'));
+    document.head.appendChild(s);
+  });
+  return xtermLoading;
+}
+function termListen() {
+  if (termUnlisten) return;
+  if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+    window.__TAURI__.event.listen('term-output', (e) => { if (xterm) xterm.write(e.payload); });
+    window.__TAURI__.event.listen('term-exited', () => {
+      termExited = true; termStarted = false;
+      if (xterm) xterm.write('\r\n[terminal keluar — klik Restart untuk membuka PowerShell baru]\r\n');
+    }).then((fn) => { termUnlisten = fn; }).catch(() => {});
+  }
+}
+async function ensureTerminal() {
+  if (termStarted && xterm) return;
+  try { await loadXterm(); } catch (e) { logOutput('Terminal: ' + e.message); return; }
+  if (!xterm) {
+    xterm = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: '#1e1e1e', foreground: '#cccccc' } });
+    xterm.open($('term-xterm'));
+    xterm.onData((d) => { if (termStarted) invoke('term_write', { data: d }).catch(() => {}); });
+    xterm.onResize((s) => { if (termStarted) invoke('term_resize', { cols: s.cols, rows: s.rows }).catch(() => {}); });
+    new ResizeObserver(() => sizeTerm()).observe($('term-xterm'));
+    termListen();
+  }
+  try {
+    await invoke('term_start', { cwd: rootFolder || null });
+    termStarted = true; termExited = false;
+    sizeTerm();
+  } catch (e) { xterm.write('\r\nGagal mulai terminal: ' + e + '\r\n'); }
+}
+function sizeTerm() {
+  if (!xterm) return;
+  const el = $('term-xterm'); if (!el || !el.clientWidth) return;
+  const cols = Math.max(20, Math.floor(el.clientWidth / 8));
+  const rows = Math.max(5, Math.floor(el.clientHeight / 17));
+  try { xterm.resize(cols, rows); } catch (e) {}
+  if (termStarted) invoke('term_resize', { cols, rows }).catch(() => {});
+}
+async function termWrite(data) { if (termStarted) { try { await invoke('term_write', { data }); } catch (e) {} } }
+function showBottomTab(name) {
+  document.querySelectorAll('.ptab[data-ptab]').forEach((b) => b.classList.toggle('active', b.dataset.ptab === name));
+  ['problems', 'output', 'terminal', 'ports'].forEach((n) => { const el = $('tab-' + n); if (el) el.classList.toggle('hidden', n !== name); });
+  if (name === 'terminal') { setTimeout(sizeTerm, 30); }
 }
 function toggleTerminal() {
-  const panel = $('terminal-panel');
-  panel.classList.toggle('hidden');
-  if (!panel.classList.contains('hidden')) $('term-input').focus();
+  const panel = $('bottom-panel');
+  const willShow = panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', !willShow);
+  if (willShow) { showBottomTab('terminal'); ensureTerminal(); if (xterm) xterm.focus(); }
 }
-function termPrint(text) {
-  const out = $('term-output');
-  out.textContent += text + (text.endsWith('\n') ? '' : '\n');
-  // RAM: buffer terminal dibatasi 200 KB — output lama dipotong, bukan menumpuk.
-  if (out.textContent.length > 200000) {
-    const cut = out.textContent.slice(-150000);
-    const nl = cut.indexOf('\n');
-    out.textContent = '…[output lama dipotong — buffer terminal dibatasi 200 KB]\n' + (nl >= 0 ? cut.slice(nl + 1) : cut);
-  }
-  out.scrollTop = out.scrollHeight;
+function restartTerminal() {
+  if (xterm) xterm.clear();
+  termStarted = false;
+  invoke('term_kill').catch(() => {});
+  ensureTerminal();
 }
-async function runTermCommand(raw) {
-  const cmd = raw.trim(); if (!cmd) return;
-  termHistory.push(cmd); if (termHistory.length > 50) termHistory.shift();
-  try { localStorage.setItem('luminacode.terminal.history', JSON.stringify(termHistory)); } catch (e) {}
-  termHistIdx = termHistory.length;
-  termPrint('$ ' + cmd);
-  // cd persisten (one-shot tidak bisa): ubah cwd terminal.
-  const cd = cmd.match(/^cd\s+(.+)$/i);
-  if (cd) {
-    let target = cd[1].trim().replace(/^["']|["']$/g, '');
-    if (target === '..') { termCwd = termCwd.replace(/[/\\][^/\\]+$/, '') || termCwd; }
-    else if (!/^[A-Za-z]:/.test(target) && !target.startsWith('/') && !target.startsWith('\\')) {
-      target = (termCwd ? termCwd.replace(/[/\\]$/, '') + '\\' : '') + target;
-    } else { termCwd = target; }
-    if (/^[A-Za-z]:/.test(target) || target.startsWith('/')) termCwd = target;
-    updateTermPrompt(); return;
+function logOutput(text) {
+  const box = $('output-log'); if (!box) return;
+  box.textContent += text + (String(text).endsWith('\n') ? '' : '\n');
+  if (box.textContent.length > 200000) box.textContent = box.textContent.slice(-150000);
+  box.scrollTop = box.scrollHeight;
+}
+
+// ---------- Source Control (panel baru v1.1) ----------
+async function renderScm() {
+  const ch = $('scm-changes'); if (!ch) return;
+  if (!rootFolder) { ch.innerHTML = '<div class="hint" style="padding:4px">Buka folder dulu.</div>'; $('scm-graph').innerHTML = ''; return; }
+  if (!gitState) { ch.innerHTML = '<div class="hint" style="padding:4px">Memuat status git...</div>'; return; }
+  const list = gitState.changed || [];
+  if (!list.length) { ch.innerHTML = '<div class="hint" style="padding:4px">Tidak ada perubahan.</div>'; }
+  else {
+    ch.innerHTML = '';
+    list.forEach((f) => {
+      const el = document.createElement('div');
+      el.className = 'scm-item';
+      el.innerHTML = '<span class="st">M</span>' + escapeHtml(f);
+      el.title = f; el.onclick = () => openFile(rootFolder.replace(/[/\\]$/, '') + '/' + f);
+      ch.appendChild(el);
+    });
   }
-  if (cmd.toLowerCase() === 'clear' || cmd.toLowerCase() === 'cls') { $('term-output').textContent = ''; return; }
   try {
-    const out = await invoke('run_terminal_command', { command: cmd, cwd: termCwd || null });
-    termPrint(out); refreshGitInfo();
-  } catch (e) { termPrint('Gagal: ' + e); }
+    const log = await invoke('git_log', { root: rootFolder });
+    const g = $('scm-graph'); g.innerHTML = '';
+    if (!log.length) { g.innerHTML = '<div class="hint" style="padding:4px">Belum ada commit.</div>'; }
+    log.forEach((c) => {
+      const el = document.createElement('div');
+      el.className = 'scm-graph-item';
+      el.innerHTML = '<span class="h">' + escapeHtml(c.hash) + '</span><span class="d">' + escapeHtml(c.date) + '</span>' + escapeHtml(c.message);
+      el.title = c.author + ' — ' + c.date;
+      g.appendChild(el);
+    });
+  } catch (e) { $('scm-graph').innerHTML = '<div class="hint" style="padding:4px">Gagal baca git log.</div>'; }
+}
+async function doCommit() {
+  const msg = $('scm-message').value.trim();
+  if (!msg) { $('scm-status').textContent = 'Isi dulu pesan commit.'; return; }
+  if (!rootFolder) { $('scm-status').textContent = 'Buka folder dulu.'; return; }
+  $('scm-status').textContent = 'Commit...';
+  try {
+    const out = await invoke('git_commit', { root: rootFolder, message: msg });
+    $('scm-message').value = '';
+    $('scm-status').textContent = 'Commit berhasil.';
+    logOutput(out);
+    await refreshGitInfo();
+  } catch (e) { $('scm-status').textContent = 'Gagal: ' + e; }
+}
+
+// ---------- Run and Debug + Extensions ----------
+function runActiveFile() {
+  const tb = activeTab();
+  if (!tb) { $('run-status').textContent = 'Buka file dulu.'; return; }
+  const p = '"' + tb.path + '"';
+  let cmd = null;
+  if (tb.language === 'javascript' || tb.language === 'typescript') cmd = 'node ' + p;
+  else if (tb.language === 'python') cmd = 'python ' + p;
+  else if (tb.language === 'powershell') cmd = 'powershell -File ' + p;
+  else if (tb.language === 'shell') cmd = 'bash ' + p;
+  if (!cmd) { $('run-status').textContent = 'Bahasa ' + tb.language + ' belum didukung tombol Run.'; return; }
+  $('run-status').textContent = 'Menjalankan: ' + cmd;
+  toggleTerminal();
+  setTimeout(() => termWrite(cmd + '\r'), 300);
+}
+function renderExtensions() {
+  const box = $('ext-list'); if (!box || box.children.length) return;
+  const exts = [
+    ['Word Count', 'Hitung kata/baris/karakter di status bar.'],
+    ['Markdown Preview', 'Preview .md di panel kanan editor.'],
+    ['Format Document', 'Format file aktif (Monaco).'],
+    ['Git', 'Branch, status, commit, dan graph — built-in.'],
+    ['Search in Files', 'Cari teks di semua file proyek.'],
+    ['Terminal', 'PowerShell interaktif (ConPTY + xterm.js).'],
+  ];
+  exts.forEach(([n, d]) => {
+    const el = document.createElement('div');
+    el.className = 'ext-item';
+    el.innerHTML = '<div class="n">' + escapeHtml(n) + '</div><div class="d">' + escapeHtml(d) + '</div>';
+    box.appendChild(el);
+  });
 }
 
 // ---------- Wire up ----------
 $('btn-open-folder').onclick = openFolderFlow;
 $('btn-open-folder-2').onclick = openFolderFlow;
 $('btn-new-file').onclick = createNewFile;
-$('btn-save-settings').onclick = () => { readSettingsForm(); $('set-test-result').textContent = '✓ Settings tersimpan lokal.'; };
-$('btn-refresh-models').onclick = refreshModels;
+$('btn-save-settings').onclick = () => { readSettingsForm(); $('set-test-result').textContent = 'Settings tersimpan lokal.'; };
 $('btn-test-conn').onclick = refreshModels;
 $('btn-ai-send').onclick = sendAi;
+$('btn-ai-new').onclick = () => { chatHistory.length = 0; lastAiAnswer = ''; $('chat-log').innerHTML = ''; $('btn-ai-apply').disabled = true; $('btn-ai-copy').disabled = true; $('ai-input').focus(); };
+$('ai-model').onchange = (e) => { settings.model = e.target.value; saveSettings(); syncSettingsForm(); };
+$('set-model').onchange = () => { readSettingsForm(); syncSettingsForm(); };
 $('btn-split').onclick = toggleSplit;
 $('btn-md-preview').onclick = toggleMdPreview;
+$('btn-toggle-secondary').onclick = () => toggleSecondary();
 $('btn-search').onclick = doSearch;
 $('search-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
 $('btn-history-close').onclick = () => $('history-modal').classList.add('hidden');
@@ -685,13 +826,13 @@ $('st-terminal-btn').onclick = toggleTerminal;
 $('st-branch').onclick = openBranchPicker;
 $('btn-branch-close').onclick = () => $('branch-modal').classList.add('hidden');
 $('branch-modal').addEventListener('click', (e) => { if (e.target.id === 'branch-modal') $('branch-modal').classList.add('hidden'); });
-$('btn-term-close').onclick = toggleTerminal;
-$('btn-term-clear').onclick = () => { $('term-output').textContent = ''; };
-$('term-input').addEventListener('keydown', async (e) => {
-  if (e.key === 'Enter') { const v = e.target.value; e.target.value = ''; await runTermCommand(v); }
-  else if (e.key === 'ArrowUp') { e.preventDefault(); if (termHistory.length) { termHistIdx = Math.max(0, termHistIdx - 1); e.target.value = termHistory[termHistIdx] || ''; } }
-  else if (e.key === 'ArrowDown') { e.preventDefault(); termHistIdx = Math.min(termHistory.length, termHistIdx + 1); e.target.value = termHistory[termHistIdx] || ''; }
-});
+$('btn-term-close').onclick = () => $('bottom-panel').classList.add('hidden');
+$('btn-term-clear').onclick = () => { if (xterm) xterm.clear(); };
+$('btn-term-restart').onclick = restartTerminal;
+document.querySelectorAll('.ptab[data-ptab]').forEach((b) => b.onclick = () => showBottomTab(b.dataset.ptab));
+$('btn-scm-commit').onclick = doCommit;
+$('scm-message').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doCommit(); } });
+$('btn-run-file').onclick = runActiveFile;
 $('btn-ai-apply').onclick = () => {
   if (!lastAiAnswer) return;
   takeSnapshot(activeTab(), 'Apply AI');
@@ -718,15 +859,20 @@ $('goto-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('b
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openPalette(); }
+  else if (mod && e.shiftKey && (e.key === 'E' || e.key === 'e')) { e.preventDefault(); showPanel('explorer'); }
+  else if (mod && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); showPanel('search'); $('search-input').focus(); }
+  else if (mod && e.shiftKey && (e.key === 'G' || e.key === 'g')) { e.preventDefault(); showPanel('scm'); }
+  else if (mod && e.shiftKey && (e.key === 'D' || e.key === 'd')) { e.preventDefault(); showPanel('run'); }
+  else if (mod && e.shiftKey && (e.key === 'X' || e.key === 'x')) { e.preventDefault(); showPanel('extensions'); }
   else if (mod && (e.key === 'g' || e.key === 'G')) { e.preventDefault(); openGoToLine(); }
   else if (mod && (e.key === 's' || e.key === 'S')) { e.preventDefault(); saveActiveTab(); }
   else if (mod && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); openPalette(); }
+  else if (mod && e.key === ',') { e.preventDefault(); showPanel('settings'); }
   else if (e.key === '`' && e.ctrlKey) { e.preventDefault(); toggleTerminal(); }
 });
 
 // ---------- Init ----------
 syncSettingsForm();
 // initMonaco() TIDAK dipanggil di sini — lazy saat file pertama dibuka (hemat RAM startup).
-if (rootFolder) { termCwd = rootFolder; setRootFolder(rootFolder); }
-updateTermPrompt();
+if (rootFolder) setRootFolder(rootFolder);
 if (!settings.baseUrl) $('ai-status').textContent = 'Isi Base URL + API key 9router di Settings dulu.';

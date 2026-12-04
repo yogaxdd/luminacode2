@@ -22,3 +22,7 @@ desktop.ini
 # (Settings 9router disimpan lokal di mesin user via localStorage,
 #  bukan di repo — jangan pernah taruh API key / IP di sini.)
 .env
+
+# Build artifacts (jangan commit binary)
+*.zip
+dist/

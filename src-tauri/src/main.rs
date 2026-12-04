@@ -225,56 +225,145 @@ async fn ai_chat(
     Ok(text)
 }
 
-/// Terminal v0.1 (basic, one-shot): jalankan satu perintah shell di folder
-/// proyek yang dibuka, kembalikan stdout+stderr gabungan.
-/// Windows: `cmd /C <perintah>` (PowerShell bisa dipanggil eksplisit:
-/// `powershell -Command ...`). Linux/macOS (dev): `sh -c`.
-/// Batas: perintah sekali jalan (bukan shell interaktif persisten),
-/// output dipotong 200 KB. `cd` ditangani frontend (ubah cwd),
-/// `clear`/`cls` juga frontend.
-#[tauri::command]
-fn run_terminal_command(command: String, cwd: Option<String>) -> Result<String, String> {
-    let cmd = command.trim();
-    if cmd.is_empty() {
-        return Ok(String::new());
+/// Terminal v1.1 — PTY INTERAKTIF PERSISTEN (bukan one-shot cmd /C).
+/// portable-pty 0.8.1 (ConPTY di Windows 10+): PowerShell tetap hidup,
+/// prompt `PS C:\...>` asli, perintah interaktif, Ctrl+C, clear — seperti
+/// terminal VS Code. Output dialirkan ke frontend lewat event `term-output`,
+/// input dari frontend lewat `term_write`, resize lewat `term_resize`.
+/// Satu sesi terminal global; `term_start` mematikan sesi lama dulu.
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use std::io::{Read, Write};
+use std::sync::{Mutex, OnceLock};
+
+struct TermSession {
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send>,
+}
+
+static TERM: OnceLock<Mutex<Option<TermSession>>> = OnceLock::new();
+fn term_state() -> &'static Mutex<Option<TermSession>> {
+    TERM.get_or_init(|| Mutex::new(None))
+}
+
+fn term_kill_locked(slot: &mut Option<TermSession>) {
+    if let Some(mut s) = slot.take() {
+        let _ = s.child.kill();
+        let _ = s.child.wait();
     }
+}
+
+#[tauri::command]
+fn term_start(app: tauri::AppHandle, cwd: Option<String>) -> Result<String, String> {
+    {
+        let mut slot = term_state()
+            .lock()
+            .map_err(|e| format!("Terminal lock: {e}"))?;
+        term_kill_locked(&mut slot);
+    }
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("Gagal buka PTY: {e}"))?;
     #[cfg(target_os = "windows")]
-    let mut c = {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(cmd);
+    let mut cmd = {
+        let mut c = CommandBuilder::new("powershell.exe");
+        c.arg("-NoLogo");
         c
     };
     #[cfg(not(target_os = "windows"))]
-    let mut c = {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(cmd);
-        c
-    };
-    if let Some(dir) = cwd {
-        if Path::new(&dir).is_dir() {
-            c.current_dir(dir);
+    let mut cmd = CommandBuilder::new("sh");
+    if let Some(dir) = &cwd {
+        if Path::new(dir).is_dir() {
+            cmd.cwd(dir);
         }
     }
-    let out = c
-        .output()
-        .map_err(|e| format!("Gagal jalankan perintah: {e}"))?;
-    let mut text = String::new();
-    text.push_str(&String::from_utf8_lossy(&out.stdout));
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.is_empty() {
-        text.push_str(&err);
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("Gagal jalankan PowerShell: {e}"))?;
+    // Sinyal hidup sesi: child dipindah ke state setelah reader jalan.
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("Gagal baca PTY: {e}"))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| format!("Gagal tulis PTY: {e}"))?;
+    let master = pair.master;
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if app2.emit("term-output", text).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = app2.emit("term-exited", "Terminal keluar.");
+    });
+    {
+        let mut slot = term_state()
+            .lock()
+            .map_err(|e| format!("Terminal lock: {e}"))?;
+        *slot = Some(TermSession {
+            writer,
+            master,
+            child,
+        });
     }
-    if text.len() > 200_000 {
-        text.truncate(200_000);
-        text.push_str("\n…[output dipotong 200 KB]");
-    }
-    if text.trim().is_empty() {
-        text = format!(
-            "(perintah selesai, exit code {})",
-            out.status.code().unwrap_or(-1)
-        );
-    }
-    Ok(text)
+    // child dipakai untuk kill/wait — simpan status hidup via try_wait di kill.
+    let _ = &mut child;
+    Ok("Terminal PowerShell dimulai.".to_string())
+}
+
+#[tauri::command]
+fn term_write(data: String) -> Result<(), String> {
+    let mut slot = term_state()
+        .lock()
+        .map_err(|e| format!("Terminal lock: {e}"))?;
+    let s = slot.as_mut().ok_or("Terminal belum dimulai.")?;
+    s.writer
+        .write_all(data.as_bytes())
+        .map_err(|e| format!("Gagal tulis ke terminal: {e}"))?;
+    s.writer.flush().ok();
+    Ok(())
+}
+
+#[tauri::command]
+fn term_resize(cols: u16, rows: u16) -> Result<(), String> {
+    let slot = term_state()
+        .lock()
+        .map_err(|e| format!("Terminal lock: {e}"))?;
+    let s = slot.as_ref().ok_or("Terminal belum dimulai.")?;
+    s.master
+        .resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("Gagal resize PTY: {e}"))
+}
+
+#[tauri::command]
+fn term_kill() -> Result<(), String> {
+    let mut slot = term_state()
+        .lock()
+        .map_err(|e| format!("Terminal lock: {e}"))?;
+    term_kill_locked(&mut slot);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -652,6 +741,86 @@ fn checkout_branch(root: String, branch: String) -> Result<String, String> {
     Ok(msg.trim().to_string())
 }
 
+#[derive(Debug, Serialize)]
+struct GitLogEntry {
+    hash: String,
+    author: String,
+    date: String,
+    message: String,
+}
+
+/// git log --oneline ringkas (30 commit terakhir) untuk panel Source Control > Graph.
+#[tauri::command]
+fn git_log(root: String) -> Result<Vec<GitLogEntry>, String> {
+    let rootp = Path::new(&root);
+    if resolve_git_dir(rootp).is_none() {
+        return Ok(vec![]);
+    }
+    let out = match run_git(
+        rootp,
+        &[
+            "log",
+            "--format=%H%x1f%an%x1f%ad%x1f%s",
+            "--date=short",
+            "-30",
+        ],
+    ) {
+        Some(o) => o,
+        None => return Ok(vec![]),
+    };
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('\u{1f}').collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        entries.push(GitLogEntry {
+            hash: parts[0].chars().take(7).collect(),
+            author: parts[1].to_string(),
+            date: parts[2].to_string(),
+            message: parts[3].to_string(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Commit dari panel Source Control: stage semua perubahan lalu commit.
+/// Pesan wajib diisi; nama tidak dipakai untuk perintah shell (argumen
+/// terpisah, bukan string shell) sehingga aman dari injeksi.
+#[tauri::command]
+fn git_commit(root: String, message: String) -> Result<String, String> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err("Pesan commit kosong. Isi dulu kotak Message.".into());
+    }
+    let rootp = Path::new(&root);
+    if resolve_git_dir(rootp).is_none() {
+        return Err("Folder ini bukan repo git (tidak ada .git).".into());
+    }
+    let add = std::process::Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(rootp)
+        .output()
+        .map_err(|e| format!("git tidak ditemukan / gagal dijalankan: {e}"))?;
+    if !add.status.success() {
+        return Err(format!(
+            "git add gagal: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+    }
+    let out = std::process::Command::new("git")
+        .args(["commit", "-m", msg])
+        .current_dir(rootp)
+        .output()
+        .map_err(|e| format!("git tidak ditemukan / gagal dijalankan: {e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return Err(format!("git commit gagal: {}", text.trim()));
+    }
+    Ok(text.trim().to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -662,7 +831,12 @@ fn main() {
             pick_folder,
             get_models,
             ai_chat,
-            run_terminal_command,
+            term_start,
+            term_write,
+            term_resize,
+            term_kill,
+            git_log,
+            git_commit,
             search_in_files,
             get_git_branch,
             git_info,

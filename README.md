@@ -1,4 +1,4 @@
-# LuminaCode v1
+# LuminaCode v1.1
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
@@ -15,6 +15,20 @@ Jangan campur file ke repo itu.
 > ⚠️ Jangan tertukar dengan repo **yogaxdd/luminacode** (sudah ada sejak
 > 26 Feb 2026, isinya binary VS Code tanpa branding MS). Repo itu
 > **jangan ditimpa** — proyek ini memakai repo baru **luminacode2**.
+
+## Fitur v1.1 (revisi besar — UI mirip persis VS Code, tetap ringan)
+
+| Fitur | Status |
+|---|---|
+| Layout VS Code: Activity Bar 48px (Explorer/Search/Source Control/Run & Debug/Extensions, bawah: Accounts + Settings), Sidebar, Editor + tab + breadcrumbs, Panel bawah (Problems/Output/Terminal/Ports), Status Bar biru #007ACC | ✅ |
+| Ikon inline SVG gaya Codicon, tanpa emoji sama sekali | ✅ |
+| `window.__TAURI__` global aktif (`withGlobalTauri: true`) — semua command Rust jalan di build produksi | ✅ |
+| Buka folder pakai dialog native — tanpa prompt ketik path manual | ✅ |
+| Terminal PowerShell INTERAKTIF persisten (portable-pty 0.8.1 / ConPTY + xterm.js lazy-load) | ✅ |
+| AI Chat di Secondary Sidebar kanan; model HANYA 6 model CodePad (default GPT 6 Sol), GET /models cuma Tes Koneksi | ✅ |
+| Source Control panel: Changes, Message (Ctrl+Enter), Commit, Graph (git log) | ✅ |
+| Run and Debug panel: Run File Aktif (Node/Python/PowerShell/shell) | ✅ |
+| Extensions panel: built-in saja (tanpa Marketplace) | ✅ |
 
 ## Fitur v1
 
@@ -45,7 +59,7 @@ Jangan campur file ke repo itu.
 | Terminal history persisten (tersimpan lokal, maks 50 perintah) | ✅ |
 | Word Count bawaan (kata/baris/karakter di status bar) | ✅ |
 | Extensions full marketplace | ❌ TIDAK masuk v1 — sama seperti versi iPad: hanya built-in (Word Count). Bukan Marketplace VS Code. |
-| Terminal interaktif persisten (shell tetap hidup antar perintah) | ❌ v1 masih one-shot per perintah (plus `cd` persisten di frontend). |
+| Terminal interaktif persisten (shell tetap hidup antar perintah) | ✅ v1.1 — PowerShell persisten via ConPTY + xterm.js |
 
 ## Arsitektur
 

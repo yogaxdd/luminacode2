@@ -8,147 +8,201 @@
 </head>
 <body>
 <div id="app">
-  <!-- Activity Bar -->
-  <div id="activitybar">
-    <button class="act active" data-panel="explorer" title="Explorer">📁</button>
-    <button class="act" data-panel="ai" title="AI Chat (9router)">✦</button>
-    <button class="act" data-panel="search" title="Search in Files">🔍</button>
-    <button class="act" data-panel="outline" title="Outline">☰</button>
-    <button class="act" data-panel="settings" title="Settings">⚙️</button>
-    <div class="act-spacer"></div>
-    <button class="act" id="act-about" title="Tentang">?</button>
-  </div>
-
-  <!-- Sidebar -->
-  <div id="sidebar">
-    <div id="panel-explorer" class="panel">
-      <div class="panel-header">EXPLORER</div>
-      <div id="folder-banner"><span id="folder-name">Belum ada folder dibuka</span></div>
-      <div class="explorer-actions">
-        <button id="btn-open-folder">Buka Folder…</button>
-        <button id="btn-new-file" title="File baru di folder aktif">＋ File</button>
-      </div>
-      <div id="tree"></div>
+  <div id="workbench">
+    <!-- Activity Bar — 48px, #333333, ikon SVG gaya Codicon (tanpa emoji) -->
+    <div id="activitybar">
+      <button class="act active" data-panel="explorer" title="Explorer (Ctrl+Shift+E)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5h5.5L12 5v9.5H3z" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8.5 1.5V5H12" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 8.5h5M5.5 11h5" stroke="currentColor" stroke-width="1.2"/></svg></button>
+      <button class="act" data-panel="search" title="Search (Ctrl+Shift+F)"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.2 10.2 14 14" stroke="currentColor" stroke-width="1.5"/></svg></button>
+      <button class="act" data-panel="scm" title="Source Control (Ctrl+Shift+G)"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5 5.3v5.4M6.6 3.9c2.2 0 3.3.9 3.3 2.1 0 1.1-1 1.6-2.3 1.8" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button>
+      <button class="act" data-panel="run" title="Run and Debug (Ctrl+Shift+D)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.5 12 8l-7.5 5.5z" fill="currentColor"/><circle cx="11.5" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M11.5 10.4v3.2M9.9 12h3.2" stroke="currentColor" stroke-width="1.1"/></svg></button>
+      <button class="act" data-panel="extensions" title="Extensions (Ctrl+Shift+X)"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="5.5" height="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="1.5" width="5.5" height="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="1.5" y="9" width="5.5" height="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9" width="5.5" height="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
+      <div class="act-spacer"></div>
+      <button class="act" data-panel="account" title="Accounts"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.8 14c.7-2.8 2.8-4.2 5.2-4.2s4.5 1.4 5.2 4.2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
+      <button class="act" data-panel="settings" title="Manage / Settings (Ctrl+,)"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3" stroke="currentColor" stroke-width="1.3"/></svg></button>
     </div>
 
-    <div id="panel-ai" class="panel hidden">
-      <div class="panel-header">AI CHAT — 9ROUTER</div>
-      <div id="ai-status">Belum dites. Isi Settings dulu.</div>
-      <div id="chat-log"></div>
-      <div id="ai-composer">
-        <label class="chk"><input type="checkbox" id="ai-include-file" checked> Sertakan file aktif</label>
-        <textarea id="ai-input" rows="3" placeholder="Tanya AI… (Enter = kirim, Shift+Enter = baris baru)"></textarea>
-        <div class="row">
-          <button id="btn-ai-send">Kirim</button>
-          <button id="btn-ai-apply" disabled>Apply ke Editor</button>
-          <button id="btn-ai-copy" disabled>Copy</button>
+    <!-- Sidebar kiri — #252526 -->
+    <div id="sidebar">
+      <div id="panel-explorer" class="panel">
+        <div class="panel-header">EXPLORER</div>
+        <div id="folder-banner"><span id="folder-name">Belum ada folder dibuka</span></div>
+        <div class="explorer-actions">
+          <button id="btn-open-folder">Buka Folder</button>
+          <button id="btn-new-file" title="File baru di folder aktif">File Baru</button>
         </div>
-        <div class="hint">Apply: sisipkan blok kode terbesar dari jawaban terakhir di kursor. Kalau tidak ada blok kode, seluruh jawaban disisipkan.</div>
-      </div>
-    </div>
-
-    <div id="panel-search" class="panel hidden">
-      <div class="panel-header">SEARCH IN FILES</div>
-      <div class="settings-body">
-        <input id="search-input" placeholder="Cari di semua file…" spellcheck="false">
-        <div class="row">
-          <label class="chk"><input type="checkbox" id="search-case"> Aa case</label>
-          <label class="chk"><input type="checkbox" id="search-word"> ab whole word</label>
+        <div id="tree"></div>
+        <div class="sidebar-section">
+          <div class="panel-header">OUTLINE</div>
+          <div id="outline-list"></div>
         </div>
-        <button id="btn-search">Cari</button>
-        <div id="search-status" class="hint"></div>
       </div>
-      <div id="search-results"></div>
+
+      <div id="panel-search" class="panel hidden">
+        <div class="panel-header">SEARCH</div>
+        <div class="settings-body">
+          <input id="search-input" placeholder="Search" spellcheck="false">
+          <input id="search-replace" placeholder="Replace" spellcheck="false">
+          <div class="row">
+            <label class="chk"><input type="checkbox" id="search-case"> Aa</label>
+            <label class="chk"><input type="checkbox" id="search-word"> ab</label>
+          </div>
+          <button id="btn-search">Cari</button>
+          <div id="search-status" class="hint"></div>
+        </div>
+        <div id="search-results"></div>
+      </div>
+
+      <div id="panel-scm" class="panel hidden">
+        <div class="panel-header">SOURCE CONTROL</div>
+        <div class="settings-body">
+          <textarea id="scm-message" rows="3" placeholder="Message (Ctrl+Enter untuk commit)"></textarea>
+          <button id="btn-scm-commit">Commit</button>
+          <div id="scm-status" class="hint"></div>
+          <div class="scm-subhead">CHANGES</div>
+          <div id="scm-changes"></div>
+          <div class="scm-subhead">GRAPH</div>
+          <div id="scm-graph"></div>
+        </div>
+      </div>
+
+      <div id="panel-run" class="panel hidden">
+        <div class="panel-header">RUN AND DEBUG</div>
+        <div class="settings-body">
+          <div class="hint">Jalankan file aktif di terminal (Node / Python / shell sesuai bahasa).</div>
+          <button id="btn-run-file">Run File Aktif</button>
+          <div id="run-status" class="hint"></div>
+        </div>
+      </div>
+
+      <div id="panel-extensions" class="panel hidden">
+        <div class="panel-header">EXTENSIONS</div>
+        <div class="settings-body">
+          <div class="hint">Built-in saja di v1.1 — tidak ada Marketplace VS Code (itu butuh extension host Electron).</div>
+          <div id="ext-list"></div>
+        </div>
+      </div>
+
+      <div id="panel-account" class="panel hidden">
+        <div class="panel-header">ACCOUNTS</div>
+        <div class="settings-body">
+          <div class="hint">Tidak ada akun yang terhubung. LuminaCode tidak memakai akun — AI memakai 9router lokal kamu.</div>
+        </div>
+      </div>
+
+      <div id="panel-settings" class="panel hidden">
+        <div class="panel-header">SETTINGS</div>
+        <div class="settings-body">
+          <h3>9router</h3>
+          <label>Base URL</label>
+          <input id="set-baseurl" type="text" placeholder="http://localhost:20128/v1" spellcheck="false">
+          <div class="hint">Contoh: alamat 9router kamu + <code>/v1</code>. Bukan IP publik kalau bisa — pakai Tailscale / localhost.</div>
+          <label>API Key</label>
+          <input id="set-apikey" type="password" placeholder="API key 9router (kosong = tanpa key)" spellcheck="false">
+          <label>Model</label>
+          <select id="set-model"></select>
+          <button id="btn-test-conn">Tes Koneksi</button>
+          <div id="set-test-result"></div>
+          <h3>Editor</h3>
+          <label class="chk"><input type="checkbox" id="set-wordwrap" checked> Word Wrap</label>
+          <label class="chk"><input type="checkbox" id="set-minimap" checked> Minimap</label>
+          <label>Ukuran font</label>
+          <select id="set-fontsize"><option>12</option><option selected>14</option><option>16</option><option>18</option></select>
+          <label>Tema editor</label>
+          <select id="set-theme"><option value="vs-dark" selected>Dark</option><option value="vs">Light</option></select>
+          <button id="btn-save-settings">Simpan Settings</button>
+          <div class="hint">Settings disimpan lokal di mesin ini (localStorage). <b>Tidak ada</b> API key / IP yang ditulis ke repo.</div>
+        </div>
+      </div>
     </div>
 
-    <div id="panel-outline" class="panel hidden">
-      <div class="panel-header">OUTLINE</div>
-      <div id="outline-list"></div>
+    <!-- Editor tengah -->
+    <div id="main">
+      <div id="tabbar"></div>
+      <div id="breadcrumbs"><span id="crumbs">Tidak ada file terbuka</span><span class="spacer"></span><button id="btn-md-preview" class="crumb-btn hidden" title="Toggle Markdown Preview"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.3"/></svg><span>Preview</span></button><button id="btn-split" class="crumb-btn" title="Split Editor Right"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="5.5" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="2.5" width="5.5" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/></svg><span>Split</span></button><button id="btn-toggle-secondary" class="crumb-btn" title="Toggle Secondary Sidebar — AI Chat"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.6 4.9 4.9 1.6-4.9 1.6L8 14.5l-1.6-4.9-4.9-1.6 4.9-1.6z" fill="currentColor"/></svg><span>AI Chat</span></button></div>
+      <div id="editor-wrap">
+        <div id="editor"></div>
+        <div id="editor-empty">
+          <h2>LuminaCode</h2>
+          <p>Clone VS Code ringan untuk Windows — Tauri 2 + Rust.</p>
+          <p>Buka folder dulu, lalu klik file di Explorer.</p>
+          <button id="btn-open-folder-2">Buka Folder</button>
+          <p class="hint">Ctrl+Shift+P = Command Palette &nbsp;·&nbsp; Ctrl+G = Go to Line &nbsp;·&nbsp; Ctrl+S = Save</p>
+        </div>
+        <div id="editor-fallback" class="hidden"><b>Monaco gagal dimuat (butuh internet — CDN jsDelivr).</b><br>Periksa koneksi, lalu restart app. Editor memakai Monaco dari CDN, sama seperti versi iPad.</div>
+        <div id="md-preview" class="hidden"></div>
+      </div>
+      <div id="split-pane" class="hidden">
+        <div id="split-tabbar"></div>
+        <div id="split-editor-wrap">
+          <div id="editor-right"></div>
+          <div id="split-empty">Tidak ada file lain untuk ditampilkan.<br>Buka file lain dulu, lalu Split Editor.</div>
+        </div>
+      </div>
     </div>
 
-    <div id="panel-settings" class="panel hidden">
-      <div class="panel-header">SETTINGS</div>
-      <div class="settings-body">
-        <h3>9router</h3>
-        <label>Base URL</label>
-        <input id="set-baseurl" type="text" placeholder="http://localhost:20128/v1" spellcheck="false">
-        <div class="hint">Contoh: alamat 9router kamu + <code>/v1</code>. Bukan IP publik kalau bisa — pakai Tailscale / localhost.</div>
-        <label>API Key</label>
-        <input id="set-apikey" type="password" placeholder="API key 9router (kosong = tanpa key)" spellcheck="false">
-        <label>Model</label>
-        <div class="row"><select id="set-model"><option value="">— pilih model —</option></select>
-        <button id="btn-refresh-models">↻</button></div>
-        <button id="btn-test-conn">Tes Koneksi</button>
-        <div id="set-test-result"></div>
-        <h3>Editor</h3>
-        <label class="chk"><input type="checkbox" id="set-wordwrap" checked> Word Wrap</label>
-        <label class="chk"><input type="checkbox" id="set-minimap" checked> Minimap</label>
-        <label>Ukuran font</label>
-        <select id="set-fontsize"><option>12</option><option selected>14</option><option>16</option><option>18</option></select>
-        <label>Tema editor</label>
-        <select id="set-theme"><option value="vs-dark" selected>Dark</option><option value="vs">Light</option></select>
-        <button id="btn-save-settings">Simpan Settings</button>
-        <div class="hint">Settings disimpan lokal di mesin ini (localStorage). <b>Tidak ada</b> API key / IP yang ditulis ke repo.</div>
+    <!-- Secondary Sidebar KANAN — AI Chat (seperti Copilot di VS Code) -->
+    <div id="secondary-sidebar">
+      <div id="panel-ai" class="panel">
+        <div class="panel-header"><svg class="inline-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.6 4.9 4.9 1.6-4.9 1.6L8 14.5l-1.6-4.9-4.9-1.6 4.9-1.6z" fill="currentColor"/></svg> AI CHAT — 9ROUTER</div>
+        <div id="ai-status">Belum dites. Isi Settings dulu.</div>
+        <div id="chat-log"></div>
+        <div id="ai-composer">
+          <label class="chk"><input type="checkbox" id="ai-include-file" checked> Sertakan file aktif</label>
+          <textarea id="ai-input" rows="3" placeholder="Tanya AI... (Enter = kirim, Shift+Enter = baris baru)"></textarea>
+          <div class="row">
+            <button id="btn-ai-new" title="Chat baru">+ Baru</button>
+            <button id="btn-ai-apply" disabled>Apply ke Editor</button>
+            <button id="btn-ai-copy" disabled>Copy</button>
+            <button id="btn-ai-send">Kirim</button>
+          </div>
+          <select id="ai-model" title="Model AI (hanya 6 model CodePad)"></select>
+          <div class="hint">Apply: sisipkan blok kode terbesar dari jawaban terakhir di kursor. Kalau tidak ada blok kode, seluruh jawaban disisipkan.</div>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- Editor -->
-  <div id="main">
-    <div id="tabbar"></div>
-    <div id="breadcrumbs"><span id="crumbs">Tidak ada file terbuka</span><span class="spacer"></span><button id="btn-md-preview" class="crumb-btn hidden" title="Toggle Markdown Preview">👁 Preview</button><button id="btn-split" class="crumb-btn" title="Split Editor Right">⧉ Split</button></div>
-    <div id="editor-wrap">
-      <div id="editor"></div>
-      <div id="editor-empty">
-        <h2>LuminaCode</h2>
-        <p>Clone VS Code ringan untuk Windows — Tauri 2 + Rust.</p>
-        <p>Buka folder dulu, lalu klik file di Explorer.</p>
-        <button id="btn-open-folder-2">Buka Folder…</button>
-        <p class="hint">Ctrl+Shift+P = Command Palette &nbsp;·&nbsp; Ctrl+G = Go to Line &nbsp;·&nbsp; Ctrl+S = Save</p>
-      </div>
-      <div id="editor-fallback" class="hidden"><b>Monaco gagal dimuat (butuh internet — CDN jsDelivr).</b><br>Periksa koneksi, lalu restart app. Editor memakai Monaco dari CDN, sama seperti versi iPad.</div>
-      <div id="md-preview" class="hidden"></div>
+  <!-- Panel bawah — Problems / Output / Terminal / Ports -->
+  <div id="bottom-panel" class="hidden">
+    <div id="bottom-tabs">
+      <button class="ptab" data-ptab="problems">Problems</button>
+      <button class="ptab" data-ptab="output">Output</button>
+      <button class="ptab active" data-ptab="terminal">Terminal</button>
+      <button class="ptab" data-ptab="ports">Ports</button>
+      <span class="spacer"></span>
+      <span id="term-shell-label">PowerShell</span>
+      <button id="btn-term-restart" class="mini-btn" title="Restart terminal">Restart</button>
+      <button id="btn-term-clear" class="mini-btn" title="Bersihkan terminal">Clear</button>
+      <button id="btn-term-close" class="mini-btn" title="Tutup panel">x</button>
     </div>
-    <!-- Split Editor kanan (v1): hanya tab yang BERBEDA dari tab aktif kiri -->
-    <div id="split-pane" class="hidden">
-      <div id="split-tabbar"></div>
-      <div id="split-editor-wrap">
-        <div id="editor-right"></div>
-        <div id="split-empty">Tidak ada file lain untuk ditampilkan.<br>Buka file lain dulu, lalu Split Editor.</div>
-      </div>
-    </div>
-    <!-- Terminal bawah (v0.1): shell Windows via Rust, jalan di folder proyek -->
-    <div id="terminal-panel" class="hidden">
-      <div id="terminal-header">
-        <span>TERMINAL</span>
-        <span id="term-cwd"></span>
-        <span class="spacer"></span>
-        <button id="btn-term-clear" title="Bersihkan output">Clear</button>
-        <button id="btn-term-close" title="Tutup terminal">×</button>
-      </div>
-      <div id="term-output"></div>
-      <div id="term-input-row"><span id="term-prompt">&gt;</span><input id="term-input" placeholder="ketik perintah… (↑/↓ riwayat, Ctrl+` toggle)" spellcheck="false"></div>
-    </div>
+    <div id="tab-problems" class="ptab-body hidden"><div id="problems-list" class="hint" style="padding:8px">No problems detected.</div></div>
+    <div id="tab-output" class="ptab-body hidden"><div id="output-log" class="term-log"></div></div>
+    <div id="tab-terminal" class="ptab-body"><div id="term-xterm"></div></div>
+    <div id="tab-ports" class="ptab-body hidden"><div class="hint" style="padding:8px">No forwarded ports.</div></div>
   </div>
-</div>
 
-<!-- Status Bar -->
-<div id="statusbar">
-  <button id="st-terminal-btn" title="Toggle Terminal (Ctrl+`)">Terminal</button>
-  <span id="st-file">Tidak ada file</span>
-  <button id="st-branch" title="Klik untuk ganti branch"> main</button>
-  <span class="spacer"></span>
-  <span id="st-model">Model: —</span>
-  <span id="st-save">Saved</span>
-  <span id="st-words"></span>
-  <span id="st-lang">Plain Text</span>
-  <span id="st-pos">Ln 1, Col 1</span>
+  <!-- Status Bar — biru #007ACC -->
+  <div id="statusbar">
+    <button id="st-branch" title="Klik untuk ganti branch"><svg class="inline-svg" viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5 5.3v5.4M6.6 3.9c2.2 0 3.3.9 3.3 2.1 0 1.1-1 1.6-2.3 1.8" fill="none" stroke="currentColor" stroke-width="1.3"/></svg><span id="st-branch-text">main</span></button>
+    <span id="st-errors">0 Problems</span>
+    <button id="st-terminal-btn" title="Toggle Terminal (Ctrl+`)">Terminal</button>
+    <span id="st-file">Tidak ada file</span>
+    <span class="spacer"></span>
+    <span id="st-model">Model: GPT 6 Sol</span>
+    <span id="st-save">Saved</span>
+    <span id="st-words"></span>
+    <span id="st-spaces">Spaces: 2</span>
+    <span id="st-encoding">UTF-8</span>
+    <span id="st-eol">LF</span>
+    <span id="st-lang">Plain Text</span>
+    <span id="st-pos">Ln 1, Col 1</span>
+  </div>
 </div>
 
 <!-- Command Palette -->
 <div id="palette" class="overlay hidden">
   <div class="palette-box">
-    <input id="palette-input" placeholder="Ketik perintah atau :nomor-baris (mis. :12)…" spellcheck="false">
+    <input id="palette-input" placeholder="Ketik perintah atau :nomor-baris (mis. :12)..." spellcheck="false">
     <div id="palette-list"></div>
   </div>
 </div>
@@ -177,7 +231,7 @@
 <div id="gotoline" class="overlay hidden">
   <div class="palette-box">
     <div class="modal-title">Go to Line <span id="goto-range"></span></div>
-    <input id="goto-input" type="number" min="1" placeholder="Nomor baris…" spellcheck="false">
+    <input id="goto-input" type="number" min="1" placeholder="Nomor baris..." spellcheck="false">
     <div class="row"><button id="btn-goto-go">Go</button><button id="btn-goto-cancel">Batal</button></div>
   </div>
 </div>
