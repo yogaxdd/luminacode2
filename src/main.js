@@ -608,14 +608,92 @@ async function refreshModels() {
 }
 
 // ---------- AI Chat ----------
-function addChatMsg(role, text, isErr) {
+// v1.2: jawaban AI di-render sebagai Markdown (marked.js, reuse dari
+// Markdown Preview) + disanitasi; pesan USER tetap teks polos.
+// escapeHtml() sudah ada di atas (baris ~337) — dipakai ulang di sini.
+// Sanitasi HTML hasil marked.parse: jawaban AI adalah teks dari model,
+// jangan biarkan HTML mentah di dalamnya dieksekusi (script/iframe,
+// atribut on*, href javascript:, dll).
+function sanitizeAiHtml(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const BAD_TAGS = ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'link', 'meta', 'style', 'title', 'base'];
+  const walk = (node) => {
+    [...node.children].forEach((child) => {
+      const tag = child.tagName.toLowerCase();
+      if (BAD_TAGS.includes(tag)) { child.remove(); return; }
+      [...child.attributes].forEach((a) => {
+        const name = a.name.toLowerCase();
+        if (name.startsWith('on') || name === 'style' || name === 'srcdoc') child.removeAttribute(a.name);
+        else if ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(a.value)) child.removeAttribute(a.name);
+      });
+      if (tag === 'a') { child.setAttribute('target', '_blank'); child.setAttribute('rel', 'noopener noreferrer'); }
+      walk(child);
+    });
+  };
+  walk(tpl.content);
+  return tpl.innerHTML;
+}
+async function renderAiMarkdown(text) {
+  try { await loadMarked(); } catch (e) { return escapeHtml(text); }
+  let html;
+  try { html = marked.parse(text, { breaks: true, gfm: true }); }
+  catch (e) { return escapeHtml(text); }
+  try { return sanitizeAiHtml(html); }
+  catch (e) { return escapeHtml(text); }
+}
+// Tombol Copy per blok kode di jawaban AI (tanpa emoji).
+function addCodeCopyButtons(el) {
+  el.querySelectorAll('pre').forEach((pre) => {
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'code-copy-btn'; btn.textContent = 'Copy';
+    btn.onclick = () => {
+      const code = pre.querySelector('code');
+      const txt = code ? code.textContent : pre.textContent;
+      navigator.clipboard.writeText(txt).then(() => {
+        btn.textContent = 'Disalin'; setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      }).catch(() => { btn.textContent = 'Gagal'; setTimeout(() => { btn.textContent = 'Copy'; }, 1200); });
+    };
+    pre.appendChild(btn);
+  });
+}
+async function addChatMsg(role, text, isErr) {
   const log = $('chat-log');
   const el = document.createElement('div');
   el.className = 'chat-msg ' + (role === 'user' ? 'user' : 'ai') + (isErr ? ' err' : '');
-  el.textContent = text; log.appendChild(el);
+  if (role === 'ai' && !isErr) {
+    el.innerHTML = await renderAiMarkdown(text);
+    addCodeCopyButtons(el);
+  } else {
+    el.textContent = text;
+  }
+  log.appendChild(el);
   // RAM: DOM log dibatasi 100 pesan terakhir — pesan lama dibuang dari DOM.
   while (log.children.length > 100) log.removeChild(log.firstChild);
   log.scrollTop = log.scrollHeight;
+  return el;
+}
+// v1.2: indikator "Berpikir..." + timer selama menunggu jawaban 9router.
+let aiThinkingEl = null, aiThinkingTimer = null, aiThinkingStart = 0, aiPrevStatus = '';
+function showThinking() {
+  hideThinking();
+  aiPrevStatus = $('ai-status').textContent;
+  const log = $('chat-log');
+  const el = document.createElement('div');
+  el.className = 'chat-msg ai thinking';
+  el.innerHTML = '<span class="thinking-label">Berpikir</span><span class="thinking-dots"><span>.</span><span>.</span><span>.</span></span><span class="thinking-timer">0 dtk</span>';
+  log.appendChild(el); log.scrollTop = log.scrollHeight;
+  aiThinkingEl = el; aiThinkingStart = Date.now();
+  aiThinkingTimer = setInterval(() => {
+    const t = aiThinkingEl && aiThinkingEl.querySelector('.thinking-timer');
+    if (t) t.textContent = Math.floor((Date.now() - aiThinkingStart) / 1000) + ' dtk';
+  }, 500);
+  $('ai-status').textContent = 'Menunggu jawaban...';
+}
+function hideThinking() {
+  if (aiThinkingTimer) { clearInterval(aiThinkingTimer); aiThinkingTimer = null; }
+  if (aiThinkingEl) { aiThinkingEl.remove(); aiThinkingEl = null; }
+  if (aiPrevStatus) { $('ai-status').textContent = aiPrevStatus; aiPrevStatus = ''; }
 }
 function trimChatHistory() {
   // RAM: history AI yang dikirim ke 9router dibatasi 20 pesan terakhir.
@@ -627,9 +705,11 @@ function largestCodeBlock(text) {
   if (!blocks.length) return null;
   return blocks.sort((a, b) => b.length - a.length)[0];
 }
+let aiBusy = false, aiGen = 0; // aiBusy: cegah kirim ganda; aiGen: buang jawaban basi kalau chat di-reset saat menunggu
 async function sendAi() {
+  if (aiBusy) return;
   const input = $('ai-input'); const q = input.value.trim(); if (!q) return;
-  if (!settings.baseUrl || !settings.model) { addChatMsg('ai', 'Isi Base URL + pilih Model dulu di Settings, lalu Tes Koneksi.', true); showPanel('settings'); return; }
+  if (!settings.baseUrl || !settings.model) { await addChatMsg('ai', 'Isi Base URL + pilih Model dulu di Settings, lalu Tes Koneksi.', true); showPanel('settings'); return; }
   input.value = '';
   let full = q;
   const t = activeTab();
@@ -637,16 +717,25 @@ async function sendAi() {
     full = 'File aktif: ' + t.name + ' (' + t.language + ')\n```' + t.language + '\n' + editor.getModel().getValue() + '\n```\n\nPertanyaan: ' + q;
   }
   chatHistory.push({ role: 'user', content: full }); trimChatHistory();
-  addChatMsg('user', q);
+  await addChatMsg('user', q);
+  aiBusy = true; const gen = ++aiGen;
   $('btn-ai-send').disabled = true;
+  showThinking();
   try {
     const answer = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: chatHistory.slice(-10) });
+    if (gen !== aiGen) return; // chat sudah di-reset (+ Baru) selama menunggu — buang jawaban basi
+    hideThinking();
     chatHistory.push({ role: 'assistant', content: answer }); trimChatHistory();
     lastAiAnswer = answer;
-    addChatMsg('ai', answer);
+    await addChatMsg('ai', answer);
     $('btn-ai-apply').disabled = false; $('btn-ai-copy').disabled = false;
-  } catch (e) { addChatMsg('ai', 'Gagal: ' + e, true); }
-  $('btn-ai-send').disabled = false;
+  } catch (e) {
+    if (gen !== aiGen) return;
+    hideThinking();
+    await addChatMsg('ai', 'Gagal: ' + e, true);
+  } finally {
+    if (gen === aiGen) { aiBusy = false; $('btn-ai-send').disabled = false; }
+  }
 }
 
 // ---------- Terminal v1.1 — xterm.js + PTY persisten ----------
@@ -812,7 +901,7 @@ $('btn-new-file').onclick = createNewFile;
 $('btn-save-settings').onclick = () => { readSettingsForm(); $('set-test-result').textContent = 'Settings tersimpan lokal.'; };
 $('btn-test-conn').onclick = refreshModels;
 $('btn-ai-send').onclick = sendAi;
-$('btn-ai-new').onclick = () => { chatHistory.length = 0; lastAiAnswer = ''; $('chat-log').innerHTML = ''; $('btn-ai-apply').disabled = true; $('btn-ai-copy').disabled = true; $('ai-input').focus(); };
+$('btn-ai-new').onclick = () => { aiGen++; aiBusy = false; hideThinking(); chatHistory.length = 0; lastAiAnswer = ''; $('chat-log').innerHTML = ''; $('btn-ai-apply').disabled = true; $('btn-ai-copy').disabled = true; $('btn-ai-send').disabled = false; $('ai-input').focus(); };
 $('ai-model').onchange = (e) => { settings.model = e.target.value; saveSettings(); syncSettingsForm(); };
 $('set-model').onchange = () => { readSettingsForm(); syncSettingsForm(); };
 $('btn-split').onclick = toggleSplit;

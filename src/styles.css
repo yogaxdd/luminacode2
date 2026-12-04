@@ -79,6 +79,30 @@ input:focus, select:focus, textarea:focus { outline: 1px solid #007acc; }
 .chat-msg.user { background: #094771; color: #fff; }
 .chat-msg.ai { background: #2d2d2d; }
 .chat-msg.err { background: #5a1d1d; }
+/* ---- v1.2: AI Chat — Markdown render + thinking indicator ---- */
+.chat-msg.ai { white-space: normal; }
+.chat-msg.ai p { margin: 0 0 8px; }
+.chat-msg.ai p:last-child { margin-bottom: 0; }
+.chat-msg.ai h1, .chat-msg.ai h2, .chat-msg.ai h3, .chat-msg.ai h4 { margin: 10px 0 6px; color: #eee; }
+.chat-msg.ai h1 { font-size: 16px; } .chat-msg.ai h2 { font-size: 15px; } .chat-msg.ai h3 { font-size: 14px; } .chat-msg.ai h4 { font-size: 13px; }
+.chat-msg.ai ul, .chat-msg.ai ol { margin: 4px 0 8px; padding-left: 20px; }
+.chat-msg.ai li { margin: 2px 0; }
+.chat-msg.ai a { color: #4da3ff; }
+.chat-msg.ai blockquote { margin: 6px 0; padding-left: 10px; border-left: 3px solid #555; color: #bbb; }
+.chat-msg.ai hr { border: none; border-top: 1px solid #444; margin: 8px 0; }
+.chat-msg.ai code { background: #1e1e1e; color: #ce9178; padding: 1px 4px; border-radius: 3px; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; }
+.chat-msg.ai pre { background: #1e1e1e; border: 1px solid #333; border-radius: 4px; padding: 8px; margin: 6px 0; overflow-x: auto; position: relative; }
+.chat-msg.ai pre code { background: transparent; color: #d4d4d4; padding: 0; white-space: pre; }
+.chat-msg.ai table { border-collapse: collapse; margin: 6px 0; font-size: 12px; }
+.chat-msg.ai th, .chat-msg.ai td { border: 1px solid #444; padding: 4px 8px; text-align: left; }
+.code-copy-btn { position: absolute; top: 4px; right: 4px; background: #333; color: #ccc; padding: 2px 8px; font-size: 11px; border-radius: 3px; }
+.code-copy-btn:hover { background: #094771; color: #fff; }
+.chat-msg.thinking { color: #bbb; font-style: italic; }
+.thinking-dots span { display: inline-block; animation: thinking-blink 1.2s infinite; }
+.thinking-dots span:nth-child(2) { animation-delay: .2s; }
+.thinking-dots span:nth-child(3) { animation-delay: .4s; }
+@keyframes thinking-blink { 0%, 100% { opacity: .2; } 50% { opacity: 1; } }
+.thinking-timer { margin-left: 8px; color: #888; font-style: normal; font-size: 11px; }
 #ai-composer { padding: 8px 12px 12px; border-top: 1px solid #333; display: flex; flex-direction: column; gap: 6px; }
 #ai-status { padding: 0 12px 6px; color: #888; font-size: 11px; }
 .chk { display: flex; gap: 6px; align-items: center; font-size: 12px; }
