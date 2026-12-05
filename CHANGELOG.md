@@ -1,0 +1,101 @@
+# Changelog LuminaCode
+
+## v2.6.12.2026 (2026-12-05)
+
+Revisi besar dari hasil tes user di laptop Windows asli (33 screenshot vs
+Antigravity). Prinsip tetap: ringan — tanpa Electron, tanpa language server.
+
+### Bug yang diperbaiki (prioritas 1)
+- **Markdown jawaban AI tampil mentah** (`**tebal**` / `` `kode` `` harfiah):
+  marked.js kini di-load eager saat startup + di-probe; kalau marked tidak
+  tersedia, dipakai renderer Markdown bawaan (fallback) — jawaban AI tidak
+  pernah lagi tampil mentah. Hasil probe dicatat di Output.
+- **Model picker**: ganti `<select>` native (putih/jelek) dengan tombol +
+  menu popup ter-style gelap; model aktif tampil di 3 tempat (tombol picker,
+  chip header panel AI, status bar). Satu jalur `setModel()` — ganti model
+  benar-benar mengubah model yang dipakai `ai_chat`.
+- **Terminal**: race `term_kill` tanpa await diperbaiki (kill di-await sebelum
+  start); kegagalan load/start kini tampil sebagai teks status di panel
+  (bukan panel kosong) + dicatat di Output; sizing di-retry setelah layout.
+  Tombol New / Kill / Restart / Clear berfungsi beneran.
+- **Problems / Output nyata**: Problems dari marker Monaco (klik = lompat ke
+  baris); Output mencatat aktivitas nyata (save, git, AI, terminal, Run).
+  Tab baru: Debug Console (log Run).
+- **Custom title bar**: menu File/Edit/... kini sebaris dengan judul jendela
+  + logo + tombol minimize/maximize/close sendiri (decorations native
+  dimatikan, drag region Tauri). Double-click title = maximize.
+- **Bug tutup tab terakhir**: konten editor kini dibersihkan saat tab
+  terakhir ditutup (model Monaco dikosongkan, Outline + breadcrumbs +
+  status bar di-reset) lalu tampil empty state. **Ctrl+W** menutup tab aktif.
+- **Empty state ala Antigravity**: logo LuminaCode di tengah, "LuminaCode",
+  "Code with Agent" + shortcut **Ctrl+L** (membuka panel AI Chat).
+
+### AI Chat ala Antigravity (prioritas 2)
+- Sapaan "Good to see you, YOGA. What's next?" + logo LuminaCode sendiri
+  (juga dipakai sebagai ikon app PNG/ICO).
+- Model picker di bawah dekat input; animasi AI mengetik (typewriter).
+- Conversations: riwayat chat tersimpan lokal (search, Rename, Pin,
+  Archive, Copy, Fork, Delete).
+- Apply AI dengan preview diff (Monaco diff editor, merah = sebelum,
+  hijau = sesudah) + Accept / Reject per jawaban (pilih blok kode).
+- Drag & drop file ke chat (chip lampiran), @ mention file, / perintah
+  (`/clear`, `/model`, `/file`, `/explain`, `/fix`, `/test`).
+- Panel AI bisa dibuka/tutup (Ctrl+L, tombol ×, View menu).
+
+### Menu + shortcut VS Code (prioritas 3)
+- Menu lengkap: New Text File (Untitled, Ctrl+N), New Window
+  (Ctrl+Shift+N, proses baru), Open Recent, Save As, Revert File, Close
+  Folder/Window, Auto Save (checkmark), Cut/Copy/Paste, Find/Replace in
+  Files, Toggle Line/Block Comment, Copy/Move Line, Add Cursor, Go to
+  Definition (F12) / References (Shift+F12), Next/Previous Problem
+  (F8/Shift+F8), Run File, profil terminal, dan lain-lain. Item yang belum
+  didukung tampil disabled dengan catatan jujur (mis. Start Debugging F5).
+- Shortcut: Ctrl+W, Ctrl+L, Ctrl+N, Ctrl+Shift+N, Ctrl+P/T (Quick Open),
+  Ctrl+R (Recent Projects), Ctrl+K S (Save All) vs Ctrl+K Ctrl+S
+  (Shortcuts), Ctrl+D, Ctrl+/, Shift+Alt+A, Alt+↑/↓, Shift+Alt+↑/↓,
+  Ctrl+Shift+K, Ctrl+Shift+M/U/Y (Problems/Output/Debug Console),
+  Ctrl+Shift+5 (Split Terminal), Ctrl+Shift+B (Run), F5 (Run).
+
+### Terminal ala Antigravity (prioritas 4)
+- Multi-sesi (maks 4): daftar terminal di sisi kanan, + menu profil
+  (PowerShell, cmd, Git Bash), Split Terminal, Rename, Change Color, Kill.
+  Git Bash dicari di lokasi standar + PATH (pesan jelas kalau belum install).
+
+### Lainnya (prioritas 5)
+- Extensions via Open VSX: browse/search + detail. Jujur soal batas: hanya
+  theme pack dan snippet pack yang bisa di-install (theme diterapkan
+  sebagai tema LuminaCode, snippet didaftarkan ke Monaco); extension lain
+  browse-only.
+- Preview gambar (jpg/png/gif/webp/svg), video (mp4/webm), audio, dan info
+  file biner lain — langsung di tab editor, tanpa crash.
+- Release-ready: LICENSE (MIT), README, CHANGELOG, workflow release
+  (tag → build Windows → draft Release dengan ZIP portable).
+
+### Yang TIDAK masuk (jujur)
+- Debugging dengan breakpoint (F5): belum ada debug adapter — menu tampil
+  disabled dengan penjelasan; jalankan file lewat Run (terminal).
+- Extension VS Code asli (butuh extension host): tidak bisa jalan —
+  browse-only di panel Extensions.
+- Problems workspace-wide: hanya file aktif (marker Monaco) — model Monaco
+  dipakai ulang per file, jadi diagnostik file lain tidak tersedia.
+- "Move Terminal into Editor Area": belum diimplementasikan.
+- Monaco masih dari CDN (bundling ~5 MB, menaikkan ukuran); marked.js +
+  xterm.js tetap di-bundle lokal.
+
+## v2.5.12.2026 (2026-12-04)
+- IntelliSense (toggle di Settings) + signature help, Ctrl+S tulis ke disk,
+  Ctrl+Shift+S Save All, ikon file di mana-mana, Find/Replace, zoom font,
+  3 tema baru (One Dark Pro, Solarized Dark, Light+), Git stage/unstage/
+  discard + diff, terminal New/Kill + pilih shell, Go to Symbol, Zen Mode,
+  Auto Save, Recent folders, status bar Problems dari marker Monaco,
+  marked.js + xterm.js di-bundle lokal.
+
+## v2.4.12.2026
+- Audit teliti vs vscode.dev + tema Monokai full UI.
+
+## v1.2
+- Render Markdown jawaban AI (marked.js + sanitasi), tombol Copy per blok
+  kode, indikator "Berpikir..." + timer.
+
+## v1.1
+- UI mirip VS Code, terminal PTY persisten (ConPTY + xterm.js).

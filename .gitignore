@@ -1,28 +1,4 @@
-# Rust / Tauri
-/target
-src-tauri/target/
-src-tauri/gen/
-# Cargo.lock SENGAJA tidak di-ignore: app biner, lockfile di-commit
-# supaya build GH Actions reproducible.
-**/*.rs.bk
-
-# Build artefak lokal
-*.msi
-*.exe
-
-# Editor / OS
-.vscode/
-.idea/
-*.swp
-.DS_Store
-Thumbs.db
-desktop.ini
-
-# JANGAN commit file ini kalau berisi rahasia:
-# (Settings 9router disimpan lokal di mesin user via localStorage,
-#  bukan di repo — jangan pernah taruh API key / IP di sini.)
-.env
-
-# Build artifacts (jangan commit binary)
+tests/node_modules/
 *.zip
 dist/
+dist-v*/

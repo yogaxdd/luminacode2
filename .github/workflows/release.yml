@@ -1,0 +1,67 @@
+name: Release Windows Portable (draft)
+
+# Dipicu oleh push tag v* (mis. v2.6.12.2026):
+#   git tag v2.6.12.2026 && git push origin v2.6.12.2026
+# Hasil: DRAFT Release di GitHub dengan ZIP portable terlampir.
+# Release TIDAK di-publish otomatis — user yang publish dari halaman Releases.
+# Versi di Cargo.toml / tauri.conf.json harus sudah cocok dengan tag
+# (trik semver: tag v2.6.12.2026 <-> versi mesin 2.6.12+2026).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2.0.0" --locked
+
+      - name: Build portable exe (Tauri)
+        working-directory: src-tauri
+        run: cargo tauri build
+
+      - name: Cek exe hasil build
+        shell: pwsh
+        run: |
+          Get-ChildItem src-tauri/target/release/LuminaCode.exe | Format-List Name, Length
+
+      - name: Bungkus ZIP portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path portable | Out-Null
+          Copy-Item src-tauri/target/release/LuminaCode.exe portable/LuminaCode.exe
+          Copy-Item README.md portable/README.txt
+          Copy-Item CHANGELOG.md portable/CHANGELOG.txt
+          Copy-Item LICENSE portable/LICENSE.txt
+          $tag = "${{ github.ref_name }}"
+          Compress-Archive -Path portable/* -DestinationPath "LuminaCode-$tag-windows-portable.zip" -Force
+          Get-ChildItem "LuminaCode-$tag-windows-portable.zip" | Format-List Name, Length
+
+      - name: Buat DRAFT Release + lampirkan ZIP
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: false
+          body: |
+            LuminaCode ${{ github.ref_name }} — portable Windows (tanpa install).
+            Jalankan LuminaCode.exe langsung setelah ekstrak. WebView2 sudah bawaan Windows 11.
+            Lihat CHANGELOG.txt di dalam ZIP untuk daftar perubahan.
+          files: |
+            LuminaCode-${{ github.ref_name }}-windows-portable.zip

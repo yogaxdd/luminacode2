@@ -1,6 +1,6 @@
 [package]
 name = "luminacode2"
-version = "2.5.12+2026"
+version = "2.6.12+2026"
 description = "LuminaCode — clone VS Code ringan untuk Windows (Tauri 2 + Rust)"
 authors = ["yogaxdd"]
 edition = "2021"
@@ -20,6 +20,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Pinned =0.8.1: portable-pty 0.9.x punya regresi deadlock ConPTY di Windows
 # (PSEUDOCONSOLE_INHERIT_CURSOR hang). 0.8.1 stabil.
 portable-pty = "=0.8.1"
+# v2.6: baca VSIX (zip) untuk install theme/snippet pack dari Open VSX.
+# default-features=false + deflate saja: VSIX selalu pakai DEFLATE, jadi
+# tidak perlu bzip2/zstd (hemat ukuran exe + waktu build).
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = true

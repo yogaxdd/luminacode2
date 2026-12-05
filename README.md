@@ -1,12 +1,12 @@
-# LuminaCode v2.5.12.2026
+# LuminaCode v2.6.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.5.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.5.12+2026` karena Cargo (semver) menolak
+**Versi tampil: `2.6.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.6.12+2026` karena Cargo (semver) menolak
 `2.5.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
 welcome page, About) yang tampil tetap `2.5.12.2026` persis seperti
@@ -29,6 +29,66 @@ Jangan campur file ke repo itu.
 > ⚠️ Jangan tertukar dengan repo **yogaxdd/luminacode** (sudah ada sejak
 > 26 Feb 2026, isinya binary VS Code tanpa branding MS). Repo itu
 > **jangan ditimpa** — proyek ini memakai repo baru **luminacode2**.
+
+
+
+## Tes otomatis (untuk pengembang)
+
+Tes jsdom di `tests/` membuktikan perbaikan bug v2.6 tanpa butuh Windows:
+
+```
+cd tests && npm install && node run-tests.mjs   # 12 tes
+```
+
+Mencakup: Markdown AI ke-render (marked asli + fallback bawaan),
+tutup tab terakhir mengosongkan editor, Ctrl+W, Ctrl+L, model picker,
+diff, empty state, Conversations, lampiran, Quick Open.
+
+## Yang baru di v2.6.12.2026
+
+Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
+
+- **Bug diperbaiki**: Markdown jawaban AI tidak pernah tampil mentah lagi
+  (marked.js eager + probe + renderer fallback bawaan); model picker baru
+  (menu gelap, model aktif jelas di header AI + status bar); terminal
+  diperbaiki (race kill/start, status error terlihat, tombol berfungsi);
+  Problems/Output/Debug Console nyata; **title bar kustom** (menu sebaris
+  judul + tombol window sendiri); tutup tab terakhir benar-benar
+  mengosongkan editor + **Ctrl+W**; empty state ala Antigravity
+  (logo tengah, "Code with Agent", **Ctrl+L** buka AI Chat).
+- **AI Chat ala Antigravity**: sapaan "Good to see you, YOGA", logo
+  LuminaCode sendiri, typewriter, Conversations (Rename/Pin/Archive/Copy/
+  Fork/Delete), Apply dengan preview diff (Accept/Reject), drag & drop file,
+  @ mention, / perintah.
+- **Menu + shortcut VS Code lengkap** (Untitled Ctrl+N, New Window
+  Ctrl+Shift+N, Quick Open Ctrl+P, Recent Projects Ctrl+R, dan lain-lain).
+  Debugging breakpoint belum didukung (menu tampil disabled, jujur).
+- **Terminal multi-sesi** (maks 4): daftar di kanan, profil PowerShell/cmd/
+  Git Bash, Split, Rename, Change Color.
+- **Extensions Open VSX**: browse/search; yang bisa di-install hanya theme
+  pack dan snippet pack (extension VS Code lain butuh extension host).
+- **Preview gambar/video/audio** langsung di tab editor.
+- **Ringan dijaga**: exe ~13 MB, RAM idle target 100–180 MB, tanpa
+  Electron, tanpa language server. Monaco masih CDN (bundling ~5 MB).
+
+## Instalasi (Windows 11)
+
+1. Download `LuminaCode-v2.6.12.2026-windows-portable.zip` dari
+   [Releases](../../releases) (atau dari artifact CI).
+2. Ekstrak, jalankan `LuminaCode.exe` — tanpa install, tanpa admin.
+3. Syarat: WebView2 (sudah bawaan Windows 11).
+4. AI: isi Base URL + API key 9router di Settings (Ctrl+,), lalu Tes Koneksi.
+
+## Perbandingan ringan
+
+| | LuminaCode | Antigravity / VS Code |
+|---|---|---|
+| Mesin | Tauri 2 + Rust + WebView2 bawaan Windows | Electron (Chromium sendiri) |
+| RAM idle (Task Manager) | ~9–180 MB (target) | ~1 GB (Antigravity di laptop Yoga) |
+| Ukuran exe | ~13 MB | ratusan MB |
+| IntelliSense | Provider Monaco (tanpa language server) | Language server terpisah |
+| Extension VS Code | Hanya theme/snippet pack (Open VSX) | Penuh (extension host) |
+| Debugging breakpoint | Belum didukung | Didukung |
 
 ## Fitur v2.4.12.2026 (audit teliti vs vscode.dev + tema Monokai)
 

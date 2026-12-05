@@ -92,6 +92,98 @@ fn pick_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
     Ok(picked.map(|p| p.to_string()))
 }
 
+/// Dialog simpan file (Save As) — pakai dialog native. Dipakai tab
+/// Untitled (Ctrl+N) dan File > Save As.
+#[tauri::command]
+fn pick_save(app: tauri::AppHandle, default_name: Option<String>) -> Result<Option<String>, String> {
+    let mut b = app.dialog().file();
+    if let Some(n) = default_name {
+        if !n.trim().is_empty() {
+            b = b.set_file_name(n);
+        }
+    }
+    let picked = b.blocking_save_file();
+    Ok(picked.map(|p| p.to_string()))
+}
+
+#[derive(Debug, Serialize)]
+struct BinaryFile {
+    mime: String,
+    size: u64,
+    base64: String,
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() * 4 / 3 + 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18 & 63) as usize] as char);
+        out.push(T[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn mime_for(path: &str) -> String {
+    let ext = Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// Baca file biner (gambar/video/audio) sebagai data URL base64 untuk
+/// preview di editor. Dibatasi 20 MB — file lebih besar ditolak jelas.
+#[tauri::command]
+fn read_binary_file(path: String) -> Result<BinaryFile, String> {
+    let bytes = fs::read(&path).map_err(|e| format!("Gagal baca file: {e}"))?;
+    if bytes.len() > 20_000_000 {
+        return Err("File terlalu besar untuk preview (>20 MB).".into());
+    }
+    Ok(BinaryFile {
+        mime: mime_for(&path),
+        size: bytes.len() as u64,
+        base64: base64_encode(&bytes),
+    })
+}
+
+/// Buka jendela LuminaCode kedua sebagai proses baru (File > New Window,
+/// Ctrl+Shift+N). Proses baru = state terpisah (terminal, tab, draft);
+/// folder yang dibuka di jendela baru diteruskan lewat localStorage
+/// `luminacode.openFolderOnce` yang ditulis frontend sebelum memanggil
+/// command ini — jendela baru memakainya sekali lalu menghapusnya.
+/// Dipilih proses baru (bukan WebviewWindow kedua) karena paling aman:
+/// tanpa perubahan capability Tauri, tanpa risiko label window.
+#[tauri::command]
+fn new_window() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Gagal cari exe: {e}"))?;
+    std::process::Command::new(exe)
+        .spawn()
+        .map_err(|e| format!("Gagal buka jendela baru: {e}"))?;
+    Ok("Jendela LuminaCode baru dibuka.".into())
+}
+
 // ---------------------------------------------------------------------------
 // 9router — client OpenAI-compatible, diadaptasi dari pola
 // NineRouterService.swift di versi iPad (GET /models,
@@ -238,9 +330,16 @@ async fn ai_chat(
 /// prompt `PS C:\...>` asli, perintah interaktif, Ctrl+C, clear — seperti
 /// terminal VS Code. Output dialirkan ke frontend lewat event `term-output`,
 /// input dari frontend lewat `term_write`, resize lewat `term_resize`.
-/// Satu sesi terminal global; `term_start` mematikan sesi lama dulu.
+/// v2.6: MULTI-SESI — tiap terminal punya id sendiri (HashMap), jadi panel
+/// bisa punya beberapa terminal + split. Event `term-output` membawa
+/// {id, text} dan `term-exited` membawa id (u32) supaya frontend tahu
+/// sesi mana yang keluar. Profil shell: powershell / cmd / gitbash
+/// (Git Bash dicari di lokasi standar, lalu PATH — kalau tidak ada,
+/// term_start gagal dengan pesan jelas, bukan panel kosong).
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 struct TermSession {
@@ -249,26 +348,66 @@ struct TermSession {
     child: Box<dyn portable_pty::Child + Send>,
 }
 
-static TERM: OnceLock<Mutex<Option<TermSession>>> = OnceLock::new();
-fn term_state() -> &'static Mutex<Option<TermSession>> {
-    TERM.get_or_init(|| Mutex::new(None))
+#[derive(Debug, Clone, Serialize)]
+struct TermOutput {
+    id: u32,
+    text: String,
 }
 
-fn term_kill_locked(slot: &mut Option<TermSession>) {
-    if let Some(mut s) = slot.take() {
+static TERM: OnceLock<Mutex<HashMap<u32, TermSession>>> = OnceLock::new();
+static TERM_NEXT_ID: AtomicU32 = AtomicU32::new(1);
+fn term_state() -> &'static Mutex<HashMap<u32, TermSession>> {
+    TERM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn term_kill_locked(map: &mut HashMap<u32, TermSession>, id: u32) {
+    if let Some(mut s) = map.remove(&id) {
         let _ = s.child.kill();
         let _ = s.child.wait();
     }
 }
 
-#[tauri::command]
-fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>) -> Result<String, String> {
-    {
-        let mut slot = term_state()
-            .lock()
-            .map_err(|e| format!("Terminal lock: {e}"))?;
-        term_kill_locked(&mut slot);
+fn resolve_shell(shell_name: &str) -> Result<CommandBuilder, String> {
+    let name = shell_name.trim().to_lowercase();
+    match name.as_str() {
+        "cmd" => Ok(CommandBuilder::new("cmd.exe")),
+        "gitbash" => {
+            #[cfg(target_os = "windows")]
+            {
+                for p in [
+                    "C:\\Program Files\\Git\\bin\\bash.exe",
+                    "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+                ] {
+                    if Path::new(p).is_file() {
+                        let mut c = CommandBuilder::new(p);
+                        c.arg("--login");
+                        c.arg("-i");
+                        return Ok(c);
+                    }
+                }
+                // Fallback: bash.exe dari PATH (mis. Git terpasang di lokasi lain).
+                let mut c = CommandBuilder::new("bash.exe");
+                c.arg("--login");
+                c.arg("-i");
+                Ok(c)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = name;
+                Ok(CommandBuilder::new("bash"))
+            }
+        }
+        _ => {
+            let mut c = CommandBuilder::new("powershell.exe");
+            c.arg("-NoLogo");
+            Ok(c)
+        }
     }
+}
+
+#[tauri::command]
+fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>) -> Result<u32, String> {
+    let shell_name = shell.as_deref().unwrap_or("powershell").trim().to_lowercase();
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -278,20 +417,9 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>)
             pixel_height: 0,
         })
         .map_err(|e| format!("Gagal buka PTY: {e}"))?;
-    // v2.5: pilihan shell — PowerShell (default) atau cmd. Nama shell
-    // divalidasi whitelist, bukan string bebas (cegah injeksi perintah).
-    let shell_name = shell.as_deref().unwrap_or("powershell").trim().to_lowercase();
-    #[cfg(target_os = "windows")]
-    let mut cmd = match shell_name.as_str() {
-        "cmd" => CommandBuilder::new("cmd.exe"),
-        _ => {
-            let mut c = CommandBuilder::new("powershell.exe");
-            c.arg("-NoLogo");
-            c
-        }
-    };
-    #[cfg(not(target_os = "windows"))]
-    let mut cmd = CommandBuilder::new("sh");
+    // v2.6: nama shell divalidasi whitelist di resolve_shell, bukan
+    // string bebas (cegah injeksi perintah).
+    let mut cmd = resolve_shell(&shell_name)?;
     if let Some(dir) = &cwd {
         if Path::new(dir).is_dir() {
             cmd.cwd(dir);
@@ -300,7 +428,13 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>)
     let mut child = pair
         .slave
         .spawn_command(cmd)
-        .map_err(|e| format!("Gagal jalankan PowerShell: {e}"))?;
+        .map_err(|e| {
+            if shell_name == "gitbash" {
+                format!("Gagal jalankan Git Bash: {e} (Git tidak ditemukan — install Git for Windows dulu, atau pilih PowerShell/cmd)")
+            } else {
+                format!("Gagal jalankan shell: {e}")
+            }
+        })?;
     // Sinyal hidup sesi: child dipindah ke state setelah reader jalan.
     let mut reader = pair
         .master
@@ -311,6 +445,7 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>)
         .take_writer()
         .map_err(|e| format!("Gagal tulis PTY: {e}"))?;
     let master = pair.master;
+    let id = TERM_NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let app2 = app.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -319,36 +454,39 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>)
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if app2.emit("term-output", text).is_err() {
+                    if app2
+                        .emit("term-output", TermOutput { id, text })
+                        .is_err()
+                    {
                         break;
                     }
                 }
             }
         }
-        let _ = app2.emit("term-exited", "Terminal keluar.");
+        let _ = app2.emit("term-exited", id);
     });
     {
-        let mut slot = term_state()
+        let mut map = term_state()
             .lock()
             .map_err(|e| format!("Terminal lock: {e}"))?;
-        *slot = Some(TermSession {
-            writer,
-            master,
-            child,
-        });
+        map.insert(
+            id,
+            TermSession {
+                writer,
+                master,
+                child,
+            },
+        );
     }
-    Ok(format!(
-        "Terminal {} dimulai.",
-        if shell_name == "cmd" { "cmd" } else { "PowerShell" }
-    ))
+    Ok(id)
 }
 
 #[tauri::command]
-fn term_write(data: String) -> Result<(), String> {
-    let mut slot = term_state()
+fn term_write(id: u32, data: String) -> Result<(), String> {
+    let mut map = term_state()
         .lock()
         .map_err(|e| format!("Terminal lock: {e}"))?;
-    let s = slot.as_mut().ok_or("Terminal belum dimulai.")?;
+    let s = map.get_mut(&id).ok_or("Terminal belum dimulai / sudah dimatikan.")?;
     s.writer
         .write_all(data.as_bytes())
         .map_err(|e| format!("Gagal tulis ke terminal: {e}"))?;
@@ -357,11 +495,11 @@ fn term_write(data: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn term_resize(cols: u16, rows: u16) -> Result<(), String> {
-    let slot = term_state()
+fn term_resize(id: u32, cols: u16, rows: u16) -> Result<(), String> {
+    let map = term_state()
         .lock()
         .map_err(|e| format!("Terminal lock: {e}"))?;
-    let s = slot.as_ref().ok_or("Terminal belum dimulai.")?;
+    let s = map.get(&id).ok_or("Terminal belum dimulai / sudah dimatikan.")?;
     s.master
         .resize(PtySize {
             rows,
@@ -373,11 +511,11 @@ fn term_resize(cols: u16, rows: u16) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn term_kill() -> Result<(), String> {
-    let mut slot = term_state()
+fn term_kill(id: u32) -> Result<(), String> {
+    let mut map = term_state()
         .lock()
         .map_err(|e| format!("Terminal lock: {e}"))?;
-    term_kill_locked(&mut slot);
+    term_kill_locked(&mut map, id);
     Ok(())
 }
 
@@ -1047,6 +1185,175 @@ fn git_diff_file(root: String, file: String) -> Result<GitDiff, String> {
     Ok(GitDiff { staged, unstaged })
 }
 
+// ---------------------------------------------------------------------------
+// v2.6: Extensions via Open VSX — install theme/snippet pack.
+// BATAS JUJUR: LuminaCode TIDAK punya extension host VS Code, jadi extension
+// VS Code asli (yang butuh API vscode.*) TIDAK BISA jalan. Yang BISA:
+//  - theme pack (contributes.themes): warna + tokenColors di-extract lalu
+//    diterapkan sebagai tema LuminaCode (frontend mengonversi).
+//  - snippet pack (contributes.snippets): snippet JSON di-extract lalu
+//    didaftarkan sebagai completion di Monaco (frontend).
+// Extension lain: browse-only di panel Extensions, dengan penjelasan.
+// Keamanan: URL download HARUS dari host open-vsx.org; VSIX dibatasi 10 MB;
+// file di dalam zip dibatasi ukurannya; path zip traversal ("../") ditolak
+// (zip crate by_name hanya membaca nama persis yang diminta).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct OvsxTheme {
+    label: String,
+    theme_type: String,
+    colors: serde_json::Value,
+    token_colors: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct OvsxSnippets {
+    language: String,
+    snippets: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct OvsxInstall {
+    kind: String, // "theme" | "snippet" | "other"
+    name: String,
+    themes: Vec<OvsxTheme>,
+    snippets: Vec<OvsxSnippets>,
+}
+
+fn read_zip_text(
+    archive: &mut zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
+    name: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    if name.contains("..") {
+        return None;
+    }
+    let mut f = archive.by_name(name).ok()?;
+    if f.size() as usize > max_bytes {
+        return None;
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+#[tauri::command]
+async fn install_ovsx_extension(download_url: String) -> Result<OvsxInstall, String> {
+    let url = download_url.trim().to_string();
+    if !url.starts_with("https://open-vsx.org/api/") {
+        return Err("URL download harus dari open-vsx.org.".into());
+    }
+    if !url.ends_with(".vsix") {
+        return Err("URL download bukan file .vsix.".into());
+    }
+    let client = http_client()?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Gagal download VSIX: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Download VSIX HTTP {}.", resp.status().as_u16()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Gagal baca VSIX: {e}"))?
+        .to_vec();
+    if bytes.len() > 10_000_000 {
+        return Err("VSIX terlalu besar (>10 MB).".into());
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("VSIX bukan zip yang valid: {e}"))?;
+    let pkg_txt = read_zip_text(&mut archive, "extension/package.json", 500_000)
+        .ok_or("package.json tidak ditemukan di VSIX.".to_string())?;
+    let pkg: serde_json::Value = serde_json::from_str(&pkg_txt)
+        .map_err(|e| format!("package.json bukan JSON: {e}"))?;
+    let name = pkg
+        .get("displayName")
+        .or_else(|| pkg.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("extension")
+        .to_string();
+    let mut out = OvsxInstall {
+        kind: "other".to_string(),
+        name,
+        themes: Vec::new(),
+        snippets: Vec::new(),
+    };
+    let contributes = pkg.get("contributes").cloned().unwrap_or(serde_json::Value::Null);
+    // --- themes ---
+    if let Some(themes) = contributes.get("themes").and_then(|v| v.as_array()) {
+        for t in themes.iter().take(5) {
+            let label = t
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Theme")
+                .to_string();
+            let path = match t.get("path").and_then(|v| v.as_str()) {
+                Some(p) => p.trim_start_matches("./").to_string(),
+                None => continue,
+            };
+            let full = format!("extension/{path}");
+            if let Some(txt) = read_zip_text(&mut archive, &full, 500_000) {
+                if let Ok(theme_json) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    out.themes.push(OvsxTheme {
+                        label,
+                        theme_type: theme_json
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("dark")
+                            .to_string(),
+                        colors: theme_json
+                            .get("colors")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                        token_colors: theme_json
+                            .get("tokenColors")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    });
+                }
+            }
+        }
+    }
+    // --- snippets ---
+    if let Some(snips) = contributes.get("snippets").and_then(|v| v.as_array()) {
+        for s in snips.iter().take(10) {
+            let lang = s
+                .get("language")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let path = match s.get("path").and_then(|v| v.as_str()) {
+                Some(p) => p.trim_start_matches("./").to_string(),
+                None => continue,
+            };
+            if lang.is_empty() {
+                continue;
+            }
+            let full = format!("extension/{path}");
+            if let Some(txt) = read_zip_text(&mut archive, &full, 200_000) {
+                if let Ok(sn_json) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    out.snippets.push(OvsxSnippets {
+                        language: lang,
+                        snippets: sn_json,
+                    });
+                }
+            }
+        }
+    }
+    out.kind = if !out.themes.is_empty() {
+        "theme".to_string()
+    } else if !out.snippets.is_empty() {
+        "snippet".to_string()
+    } else {
+        "other".to_string()
+    };
+    Ok(out)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1057,12 +1364,16 @@ fn main() {
             create_dir,
             pick_folder,
             pick_file,
+            pick_save,
+            read_binary_file,
+            new_window,
             get_models,
             ai_chat,
             term_start,
             term_write,
             term_resize,
             term_kill,
+            install_ovsx_extension,
             git_log,
             git_commit,
             search_in_files,

@@ -1,4 +1,4 @@
-/* LuminaCode 2.5.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+/* LuminaCode 2.6.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
    Referensi tampilan: vscode.dev (VS Code for the Web, tema default
    Dark Modern) + source microsoft/vscode (commit 7362e1a) — dipakai
    sebagai REFERENSI UI saja (layout, ukuran, warna, ikon, label),
@@ -53,7 +53,14 @@ const THEMES = {
   'solarized-dark': { label: 'Solarized Dark', monaco: 'luminacode-solarized-dark', termBg: '#002b36', termFg: '#839496' },
   'light-plus': { label: 'Light+', monaco: 'vs', termBg: '#ffffff', termFg: '#000000' },
 };
-function themeDef(id) { return THEMES[id] || THEMES['dark-modern']; }
+function themeDef(id) {
+  if (THEMES[id]) return THEMES[id];
+  if (customThemes[id]) {
+    const ct = customThemes[id];
+    return { label: ct.label, monaco: 'luminacode-custom-' + id, termBg: (ct.cssVars && ct.cssVars['--bg-editor']) || '#1f1f1f', termFg: (ct.cssVars && ct.cssVars['--fg-editor']) || '#cccccc' };
+  }
+  return THEMES['dark-modern'];
+}
 // Migrasi nilai tema lama (v1.x): 'vs-dark' -> 'dark-plus', 'vs' -> 'dark-modern'.
 if (settings.theme === 'vs-dark') settings.theme = 'dark-plus';
 else if (settings.theme === 'vs' || !THEMES[settings.theme]) settings.theme = 'dark-modern';
@@ -109,11 +116,23 @@ function defineMonacoThemes() {
   monacoThemesDefined = true;
 }
 function applyTheme(id) {
-  if (!THEMES[id]) id = 'dark-modern';
+  const isCustom = !!customThemes[id];
+  if (!THEMES[id] && !isCustom) id = 'dark-modern';
   settings.theme = id;
-  document.documentElement.dataset.theme = id;
-  if (monacoReady) { defineMonacoThemes(); monaco.editor.setTheme(themeDef(id).monaco); }
-  if (xterm) xterm.options.theme = { background: themeDef(id).termBg, foreground: themeDef(id).termFg };
+  // Tema bawaan memakai [data-theme] di CSS; tema kustom menimpa variabel
+  // lewat inline style (dibersihkan saat kembali ke tema bawaan).
+  document.documentElement.dataset.theme = THEMES[id] ? id : 'dark-modern';
+  const root = document.documentElement;
+  if (isCustom) {
+    const vars = customThemes[id].cssVars || {};
+    Object.keys(vars).forEach((k) => root.style.setProperty(k, vars[k]));
+    if (monacoReady) { try { monaco.editor.defineTheme('luminacode-custom-' + id, customThemes[id].monaco); } catch (e) {} }
+  } else {
+    Object.keys(OVSX_COLOR_MAP).forEach((k) => { const v = OVSX_COLOR_MAP[k]; if (v) root.style.removeProperty(v); });
+    root.style.removeProperty('--accent'); root.style.removeProperty('--accent-focus'); root.style.removeProperty('--fg');
+  }
+  if (monacoReady) { defineMonacoThemes(); if (isCustom) { try { monaco.editor.defineTheme('luminacode-custom-' + id, customThemes[id].monaco); } catch (e) {} } monaco.editor.setTheme(themeDef(id).monaco); }
+  terminals.forEach((t) => { if (t.xterm) { try { t.xterm.options.theme = { background: themeDef(id).termBg, foreground: t.color || themeDef(id).termFg }; } catch (e) {} } });
   saveSettings(); syncSettingsForm();
 }
 
@@ -131,7 +150,30 @@ const histByPath = new Map(); // path -> [{time, source, content}] (memori saja)
 let gitState = null; // {branch, branches, changed, ahead, behind, git_available}
 // Terminal v1.1: PTY interaktif persisten (portable-pty/ConPTY) + xterm.js.
 // Riwayat perintah ditangani shell-nya sendiri (PSReadLine PowerShell).
-let termStarted = false, xterm = null, xtermLoading = null, termUnlisten = null, termExited = false;
+// v2.6: MULTI-SESI — tiap terminal punya id dari Rust (term_start balikan
+// id u32); daftar di `terminals`, terminal aktif di `activeTermId`,
+// terminal kedua (split) di `splitTermId`. Profil default di termShell.
+let terminals = []; // {id, name, shell, color, xterm, wrap, alive}
+let activeTermId = null, splitTermId = null, termUnlisten = null, termExited = false;
+let xtermLoading = null;
+// `xterm` = instance xterm terminal AKTIF (alias, supaya kode lama yang
+// memakai `xterm` tetap jalan). Terminal aktif diganti → alias ikut diganti.
+let xterm = null;
+let termShell = localStorage.getItem('luminacode.termShell') || 'powershell';
+if (!['powershell', 'cmd', 'gitbash'].includes(termShell)) termShell = 'powershell';
+// v2.6: AI Conversations (riwayat chat, localStorage) + lampiran chat.
+const CHATS_KEY = 'luminacode.chats.v1';
+let chats = []; // {id, title, pinned, archived, createdAt, messages:[{role,content}]}
+let activeChatId = null;
+let aiAttachments = []; // {name, path?, content?, size?}
+let workspaceFiles = []; // {path, name} — hasil scan workspace (cap 300)
+let workspaceScanAt = 0;
+let customThemes = {}; // id -> {label, cssVars, monaco} (dari theme pack Open VSX)
+try { customThemes = JSON.parse(localStorage.getItem('luminacode.customThemes') || '{}') || {}; } catch (e) { customThemes = {}; }
+let installedSnippets = {}; // language -> [{label, prefix, body, description}]
+try { installedSnippets = JSON.parse(localStorage.getItem('luminacode.snippets') || '{}') || {}; } catch (e) { installedSnippets = {}; }
+let untitledCounter = 0;
+let diffEditor = null, aiDiffState = null; // {tab, original, modified, blocks:[{label, code}]}
 const chatHistory = [];   // {role, content} — dikirim ke 9router
 // v2.5: Welcome tab, Zen Mode, Auto Save, IntelliSense, Recent Folders, terminal shell.
 let welcomeOpen = localStorage.getItem('luminacode.welcomeOpen') !== '0';
@@ -140,7 +182,6 @@ let zenMode = false;
 let autoSaveTimer = null;
 let saveMsgTimer = null;
 let intelliDisposables = [];
-let termShell = localStorage.getItem('luminacode.termShell') || 'powershell';
 const RECENT_KEY = 'luminacode.recentFolders.v1';
 function getRecentFolders() {
   try { const v = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []; }
@@ -182,6 +223,28 @@ function langFor(path) {
 }
 function fileName(p) { return p.split(/[\\/]/).pop(); }
 
+// ---------- Logo LuminaCode (v2.6) ----------
+// Satu mark untuk SEMUA tempat: title bar, panel AI, empty state, dan
+// ikon app (PNG/ICO digambar dari mark yang sama, lihat tools/make-icons.py).
+// Kotak bulat gradien biru + "L" putih + sparkle — ala logo "A" Antigravity.
+function logoSvg(size) {
+  const s = size || 32;
+  return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 32 32" aria-hidden="true">'
+    + '<defs><linearGradient id="lc-g" x1="0" y1="0" x2="0" y2="1">'
+    + '<stop offset="0" stop-color="#0078d4"/><stop offset="1" stop-color="#4daafc"/>'
+    + '</linearGradient></defs>'
+    + '<rect x="0.5" y="0.5" width="31" height="31" rx="7" fill="url(#lc-g)"/>'
+    + '<path d="M9.5 7.5h3.4v13.4h9.6v3.4H9.5z" fill="#fff"/>'
+    + '<path d="M24.5 5.2l.8 2.1 2.1.8-2.1.8-.8 2.1-.8-2.1-2.1-.8 2.1-.8z" fill="#fff"/>'
+    + '</svg>';
+}
+function initLogos() {
+  const app = $('app-logo'); if (app) app.innerHTML = logoSvg(20);
+  const ai = $('ai-logo'); if (ai) ai.innerHTML = logoSvg(18);
+  const g = $('ai-greeting-logo'); if (g) g.innerHTML = logoSvg(56);
+  const e = $('empty-logo'); if (e) e.innerHTML = logoSvg(72);
+}
+
 // ---------- Ikon file (gaya Seti/Codicon, inline SVG, tanpa emoji) ----------
 const FILE_ICONS = { js: '#f7df1e', ts: '#3178c6', jsx: '#61dafb', tsx: '#61dafb', json: '#cbcb41', html: '#e44d26', css: '#42a5f5', scss: '#cd6799', py: '#3776ab', md: '#519aba', rs: '#dea584', go: '#00add8', java: '#e76f00', kt: '#7f52ff', c: '#5555ff', cpp: '#649ad2', h: '#649ad2', sh: '#4eaa25', ps1: '#012456', xml: '#e37933', yaml: '#cb171e', yml: '#cb171e', sql: '#e38c00', swift: '#f05138', txt: '#8a8a8a', toml: '#9c4221', ini: '#9c4221' };
 function fileIconSvg(name, isDir) {
@@ -198,6 +261,7 @@ function initMonaco() {
   require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs' } });
   require(['vs/editor/editor.main'], function () {
     defineMonacoThemes();
+    if (customThemes[settings.theme]) { try { monaco.editor.defineTheme('luminacode-custom-' + settings.theme, customThemes[settings.theme].monaco); } catch (e) {} }
     editor = monaco.editor.create($('editor'), {
       value: '', language: 'plaintext', theme: themeDef(settings.theme).monaco,
       automaticLayout: true, minimap: { enabled: settings.minimap },
@@ -214,9 +278,15 @@ function initMonaco() {
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveActiveTab());
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyF, () => { const a = editor.getAction('actions.find'); if (a) a.run(); });
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyH, () => { const a = editor.getAction('editor.action.startFindReplaceAction'); if (a) a.run(); });
+    // v2.6: Ctrl+W tutup tab & Ctrl+L buka AI juga dari DALAM Monaco
+    // (Monaco bisa menelan key sebelum sampai ke document keydown).
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => { if (activeTabId) closeTab(activeTabId); else if (welcomeVisible) closeWelcome(); });
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, () => openAiPanel());
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyD, () => { const a = editor.getAction('editor.action.addSelectionToNextFindMatch'); if (a) a.run(); });
     // Problems di status bar dari marker Monaco (error/warning file aktif).
     monaco.editor.onDidChangeMarkers(() => renderStatus());
     applyIntelliSenseSetting();
+    applySnippetProvider();
     if (splitOpen && !editorRight) ensureRightEditor();
     if (pendingTab) { const t = pendingTab; pendingTab = null; showTab(t); }
   }, function () { monacoLoading = false; $('editor-fallback').classList.remove('hidden'); });
@@ -480,6 +550,8 @@ function ensureRightEditor() {
   });
   bindEditorChanges(editorRight, 'right');
   editorRight.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveActiveTab());
+  editorRight.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => { if (activeTabId) closeTab(activeTabId); });
+  editorRight.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, () => openAiPanel());
   applyEditorOptions();
 }
 function renderSplitTabs() {
@@ -519,14 +591,16 @@ function closeSplit() {
 }
 function toggleSplit() { splitOpen ? closeSplit() : openSplit(); }
 async function saveAllTabs() {
+  let skippedUntitled = 0;
   for (const tb of tabs) {
     if (!tb.dirty) continue;
+    if (!tb.path) { skippedUntitled++; continue; } // Untitled: Save As satu-satu
     const v = tb.draft != null ? tb.draft : tb.content;
     try { await invoke('write_text_file', { path: tb.path, content: v }); tb.content = v; tb.dirty = false; tb.draft = null; }
     catch (e) { alert('Gagal simpan ' + tb.name + ':\n' + e); return; }
   }
   renderTabs(); renderStatus(); refreshGitInfo();
-  flashSaveMsg('Semua tersimpan');
+  flashSaveMsg(skippedUntitled ? 'Semua tersimpan (kecuali ' + skippedUntitled + ' Untitled — Save As dulu)' : 'Semua tersimpan');
 }
 
 // ---------- Markdown Preview (v1) ----------
@@ -537,22 +611,93 @@ function updateMdButton() {
 }
 function scheduleMdPreview() { clearTimeout(mdTimer); mdTimer = setTimeout(updateMdPreview, 300); }
 let markedLoading = null;
+let markedState = 'unknown'; // 'ok' | 'fallback' — tampil di Output, untuk diagnosis
 function loadScriptOnce(src) {
   return new Promise((res, rej) => {
+    let settled = false;
     const s = document.createElement('script');
     s.src = src;
-    s.onload = () => res(); s.onerror = () => rej(new Error('gagal load ' + src));
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      s.remove();
+      rej(new Error('timeout load ' + src));
+    }, 3000);
+    s.onload = () => { if (settled) return; settled = true; clearTimeout(timer); res(); };
+    s.onerror = () => { if (settled) return; settled = true; clearTimeout(timer); rej(new Error('gagal load ' + src)); };
     document.head.appendChild(s);
   });
 }
+// v2.6 — PERBAIKAN BUG #1 (jawaban AI tampil mentah `**...**` / `` `...` ``):
+// Akar masalah di v2.5: renderAiMarkdown bergantung PENUH pada marked.js
+// yang di-load lazy; kalau load gagal (atau marked.parse throw), fallback-nya
+// adalah escapeHtml(teks) — Markdown mentah tampil harfiah TANPA pesan
+// yang menjelaskan. Perbaikan:
+//  1) marked.js di-load EAGER saat startup (bukan saat pesan pertama datang),
+//     lalu di-PROBE (parse string uji) — hasilnya dicatat di Output.
+//  2) Kalau marked tidak tersedia, dipakai fallbackMarkdown() bawaan
+//     (tanpa dependensi) yang me-render **tebal**, `kode`, ```blok```,
+//     # heading, list, dan [link](...) — jadi jawaban AI TIDAK PERNAH
+//     lagi tampil mentah, apa pun kondisi load-nya.
+//  3) loadMarked() tetap dipakai sebagai pengaman (retry + CDN fallback).
+function fallbackMarkdown(text) {
+  // Renderer Markdown minimal tapi nyata — hanya dipakai kalau marked.js
+  // tidak tersedia. Input selalu di-escape dulu, lalu markup dipasang.
+  const esc = escapeHtml(text);
+  const lines = esc.split('\n');
+  let html = '', inCode = false, inList = false, listTag = '';
+  const closeList = () => { if (inList) { html += '</' + listTag + '>'; inList = false; } };
+  const inline = (s) => s
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*\w])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^```/.test(ln)) {
+      if (inCode) { html += '</code></pre>'; inCode = false; }
+      else { closeList(); html += '<pre><code>'; inCode = true; }
+      continue;
+    }
+    if (inCode) { html += ln + '\n'; continue; }
+    const h = ln.match(/^(#{1,4})\s+(.*)/);
+    const ul = ln.match(/^\s*[-*]\s+(.*)/);
+    const ol = ln.match(/^\s*\d+\.\s+(.*)/);
+    if (h) { closeList(); const lv = h[1].length; html += '<h' + lv + '>' + inline(h[2]) + '</h' + lv + '>'; }
+    else if (ul || ol) {
+      const tag = ul ? 'ul' : 'ol';
+      if (!inList || listTag !== tag) { closeList(); html += '<' + tag + '>'; inList = true; listTag = tag; }
+      html += '<li>' + inline((ul || ol)[1]) + '</li>';
+    } else if (!ln.trim()) { closeList(); }
+    else { closeList(); html += '<p>' + inline(ln) + '</p>'; }
+  }
+  closeList();
+  if (inCode) html += '</code></pre>';
+  return html;
+}
+function probeMarked() {
+  try {
+    if (window.marked && typeof marked.parse === 'function') {
+      const probe = marked.parse('**uji** `kode`', { breaks: true, gfm: true });
+      if (probe && probe.indexOf('<strong>uji</strong>') !== -1 && probe.indexOf('<code>kode</code>') !== -1) {
+        markedState = 'ok';
+        return true;
+      }
+    }
+  } catch (e) { /* jatuh ke fallback */ }
+  markedState = 'fallback';
+  return false;
+}
 function loadMarked() {
-  if (window.marked) return Promise.resolve();
+  if (window.marked && probeMarked()) return Promise.resolve();
   if (markedLoading) return markedLoading;
   // v2.5: marked.js di-bundle LOKAL (src/vendor/) — tidak tergantung
   // internet. CDN jsDelivr dipakai hanya sebagai fallback kalau file
   // lokal gagal dimuat.
   markedLoading = loadScriptOnce('vendor/marked.min.js')
-    .catch(() => loadScriptOnce('https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js'));
+    .catch(() => loadScriptOnce('https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js'))
+    .then(() => { probeMarked(); })
+    .catch(() => { markedState = 'fallback'; });
   return markedLoading;
 }
 async function updateMdPreview() {
@@ -561,9 +706,10 @@ async function updateMdPreview() {
   const txt = tb.draft != null ? tb.draft : tb.content;
   if (!window.marked) {
     box.textContent = 'Memuat marked.js…';
-    try { await loadMarked(); } catch (e) { box.textContent = 'marked.js gagal dimuat (butuh internet — CDN jsDelivr).'; return; }
+    try { await loadMarked(); } catch (e) { box.innerHTML = sanitizeAiHtml(fallbackMarkdown(txt)); return; }
   }
-  try { box.innerHTML = marked.parse(txt); } catch (e) { box.textContent = 'Gagal render Markdown: ' + e; }
+  try { box.innerHTML = sanitizeAiHtml(marked.parse(txt)); }
+  catch (e) { box.innerHTML = sanitizeAiHtml(fallbackMarkdown(txt)); }
 }
 function toggleMdPreview() {
   const tb = activeTab();
@@ -595,7 +741,7 @@ function renderOutline() {
   const list = $('outline-list'); if (!list) return;
   const tb = activeTab();
   if (!tb) { list.innerHTML = '<div class="hint" style="padding:8px">Buka file dulu.</div>'; return; }
-  const txt = tb.draft != null ? tb.draft : tb.content;
+  const txt = tb.draft != null ? tb.draft : (tb.content || '');
   const items = computeOutline(txt, tb.language);
   list.innerHTML = '';
   if (!items.length) { list.innerHTML = '<div class="hint" style="padding:8px">Tidak ada simbol di file ini.</div>'; return; }
@@ -693,7 +839,9 @@ function flashSaveMsg(text) {
   }, 2500);
 }
 function showWelcome() {
-  if (!welcomeOpen) return;
+  // v2.6: empty state (ala Antigravity) tampil SETIAP kali tidak ada tab
+  // yang terbuka — bukan cuma saat welcomeOpen. welcomeOpen hanya mengatur
+  // apakah tab "Welcome" muncul di tab bar + tampil saat startup.
   welcomeVisible = true;
   $('editor-empty').style.display = 'flex';
   $('crumbs').textContent = 'Welcome';
@@ -705,6 +853,22 @@ function closeWelcome() {
   $('editor-empty').style.display = 'none';
   renderTabs();
 }
+// v2.6 — PERBAIKAN BUG: tutup tab terakhir TIDAK membersihkan model Monaco,
+// jadi kode file yang sudah ditutup tetap tampil di editor (plus Outline
+// masih menampilkan simbol file lama). Fungsi ini membersihkan SEMUA:
+// model Monaco kiri + kanan, preview, Outline, breadcrumbs, status bar.
+function clearEditorArea() {
+  if (editor) { try { const m = editor.getModel(); if (m) m.setValue(''); } catch (e) {} }
+  if (editorRight) { try { const m = editorRight.getModel(); if (m) m.setValue(''); } catch (e) {} }
+  previewOn = false;
+  const mp = $('md-preview'); if (mp) mp.classList.add('hidden');
+  hideMediaPreview();
+  if (splitOpen) closeSplit();
+  renderCrumbs(null);
+  renderOutline();
+  updateMdButton();
+  renderStatus();
+}
 function openWelcomePage() {
   welcomeOpen = true;
   localStorage.setItem('luminacode.welcomeOpen', '1');
@@ -715,7 +879,8 @@ function openWelcomePage() {
 function renderCrumbs(tb) {
   const box = $('crumbs'); if (!box) return;
   box.innerHTML = '';
-  if (!tb) { box.textContent = 'No file opened'; return; }
+  if (!tb) { box.textContent = 'Tidak ada file terbuka'; return; }
+  if (!tb.path) { box.textContent = tb.name; return; } // tab Untitled
   const rel = (rootFolder ? tb.path.replace(rootFolder, '') : tb.path).replace(/^[/\\]/, '');
   const parts = rel.split(/[\\/]/).filter(Boolean);
   let acc = rootFolder || '';
@@ -766,6 +931,9 @@ async function revealInTree(targetPath) {
 function showTab(t) {
   welcomeVisible = false;
   $('editor-empty').style.display = 'none';
+  // v2.6: tab preview (gambar/video/audio/biner) tidak butuh Monaco.
+  if (t.preview) { showMediaPreview(t); renderCrumbs(t); renderOutline(); updateMdButton(); renderStatus(); renderTabs(); return; }
+  hideMediaPreview();
   // RAM: Monaco TIDAK di-load saat startup — baru saat file pertama dibuka.
   if (!monacoReady) { if (!monacoLoading) { monacoLoading = true; initMonaco(); } pendingTab = t; return; }
   showTabInPane(t, 'left');
@@ -826,12 +994,57 @@ function escapeHtml(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<'
 async function openFile(path) {
   let existing = tabs.find((t) => t.path === path);
   if (existing) { activeTabId = existing.id; showTab(existing); renderTabs(); return; }
+  // v2.6: gambar/video/audio dibuka sebagai tab preview (bukan Monaco);
+  // file biner lain dibuka sebagai tab info (tidak crash, tidak kosong).
+  const mk = mediaKindFor(path);
+  if (mk) { openPreviewTab(path, mk); return; }
   let content;
   try { content = await invoke('read_text_file', { path }); }
-  catch (e) { alert('Tidak bisa buka file:\n' + e); return; }
+  catch (e) {
+    const msg = String(e);
+    if (/biner|bukan teks UTF-8/i.test(msg)) { openPreviewTab(path, 'binary'); return; }
+    alert('Tidak bisa buka file:\n' + e); return;
+  }
   const t = { id: 'tab-' + Date.now() + '-' + Math.floor(Math.random() * 1e6), path, name: fileName(path), language: langFor(path), dirty: false, content, draft: null };
   tabs.push(t); activeTabId = t.id; showTab(t); renderTabs(); renderStatus();
 }
+// v2.6: preview media di editor — gambar (jpg/png/gif/webp/svg), video
+// (mp4/webm), audio (mp3/wav), dan info untuk file biner lain.
+const MEDIA_EXTS = {
+  image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico'],
+  video: ['mp4', 'webm', 'mov', 'mkv', 'avi'],
+  audio: ['mp3', 'wav', 'ogg'],
+};
+function mediaKindFor(path) {
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  for (const k in MEDIA_EXTS) if (MEDIA_EXTS[k].includes(ext)) return k;
+  return null;
+}
+function openPreviewTab(path, kind) {
+  const t = { id: 'tab-' + Date.now() + '-' + Math.floor(Math.random() * 1e6), path, name: fileName(path), language: kind, dirty: false, content: null, draft: null, preview: kind, dataUrl: null, fileSize: 0 };
+  tabs.push(t); activeTabId = t.id; showTab(t); renderTabs(); renderStatus();
+}
+async function showMediaPreview(t) {
+  const box = $('file-preview'); if (!box) return;
+  box.classList.remove('hidden');
+  if (t.preview === 'binary') {
+    const ext = (t.name.split('.').pop() || '').toUpperCase();
+    box.innerHTML = '<div class="media-info"><div class="media-info-title">' + escapeHtml(t.name) + '</div><div class="hint">File biner' + (ext ? ' (' + escapeHtml(ext) + ')' : '') + ' — tidak bisa di-preview di editor LuminaCode.</div><div class="hint">' + escapeHtml(t.path || '') + '</div></div>';
+    return;
+  }
+  if (!t.dataUrl) {
+    box.innerHTML = '<div class="hint" style="padding:16px">Memuat preview…</div>';
+    try {
+      const f = await invoke('read_binary_file', { path: t.path });
+      t.dataUrl = 'data:' + f.mime + ';base64,' + f.base64; t.fileSize = f.size;
+    } catch (e) { box.innerHTML = '<div class="hint" style="padding:16px">Gagal muat preview: ' + escapeHtml(String(e)) + '</div>'; return; }
+  }
+  const meta = '<div class="media-meta">' + escapeHtml(t.name) + (t.fileSize ? ' · ' + Math.round(t.fileSize / 1024) + ' KB' : '') + '</div>';
+  if (t.preview === 'image') box.innerHTML = '<div class="media-wrap"><img src="' + t.dataUrl + '" alt="' + escapeHtml(t.name) + '">' + meta + '</div>';
+  else if (t.preview === 'video') box.innerHTML = '<div class="media-wrap"><video src="' + t.dataUrl + '" controls autoplay loop></video>' + meta + '</div>';
+  else if (t.preview === 'audio') box.innerHTML = '<div class="media-wrap"><audio src="' + t.dataUrl + '" controls autoplay></audio>' + meta + '</div>';
+}
+function hideMediaPreview() { const box = $('file-preview'); if (box) { box.classList.add('hidden'); box.innerHTML = ''; } }
 // ---------- Save (Ctrl+S) — WAJIB VERIFIKASI v2.5 ----------
 // saveActiveTab() menulis ke disk via command Rust `write_text_file`
 // (bukan cuma menandai dirty=false), lalu update dot dirty di tab +
@@ -840,17 +1053,45 @@ async function openFile(path) {
 //  3) menu File > Save, 4) Command Palette, 5) Auto Save (silent=true).
 async function saveActiveTab(silent) {
   const t = activeTab(); if (!t || !editor) { if (!silent) flashSaveMsg('Tidak ada file aktif.'); return; }
+  if (t.preview) { if (!silent) flashSaveMsg('Preview tidak bisa disimpan.'); return; }
+  // v2.6: tab Untitled (Ctrl+N) belum punya path — Save = Save As.
+  if (!t.path) { const ok = await saveTabAs(t); if (ok && !silent) flashSaveMsg('Tersimpan'); return; }
   if (!t.dirty && !silent) { flashSaveMsg('Sudah tersimpan.'); return; }
   const v = t.draft != null ? t.draft : editor.getModel().getValue();
   try {
     await invoke('write_text_file', { path: t.path, content: v });
     t.content = v; t.dirty = false; t.draft = null; renderTabs(); renderStatus(); refreshGitInfo();
-    if (!silent) flashSaveMsg('Tersimpan');
+    if (!silent) { flashSaveMsg('Tersimpan'); logOutput('Disimpan: ' + t.path); }
     else if (settings.autoSave) flashSaveMsg('AutoSave: tersimpan');
   } catch (e) {
     if (!silent) alert('Gagal simpan:\n' + e);
     flashSaveMsg('Gagal simpan');
   }
+}
+// v2.6: Save As — dialog native (pick_save), dipakai tab Untitled dan
+// File > Save As. Mengembalikan true kalau berhasil disimpan.
+async function saveTabAs(t) {
+  let picked;
+  try { picked = await invoke('pick_save', { defaultName: t.name }); }
+  catch (e) { alert('Gagal buka dialog simpan:\n' + e); return false; }
+  if (!picked) return false;
+  t.path = picked; t.name = fileName(picked); t.language = langFor(picked); t.untitled = false;
+  const v = (t.id === activeTabId && editor && editor.getModel()) ? editor.getModel().getValue() : (t.draft != null ? t.draft : (t.content || ''));
+  try {
+    await invoke('write_text_file', { path: t.path, content: v });
+    t.content = v; t.dirty = false; t.draft = null;
+    renderTabs(); renderStatus(); refreshGitInfo();
+    logOutput('Disimpan sebagai: ' + t.path);
+    return true;
+  } catch (e) { alert('Gagal simpan:\n' + e); return false; }
+}
+// v2.6: tab Untitled ala VS Code (Ctrl+N) — belum punya file di disk.
+function createUntitledTab() {
+  untitledCounter++;
+  const name = 'Untitled-' + untitledCounter;
+  const t = { id: 'tab-' + Date.now() + '-' + Math.floor(Math.random() * 1e6), path: null, name, language: 'plaintext', dirty: false, content: '', draft: null, untitled: true };
+  tabs.push(t); activeTabId = t.id; showTab(t); renderTabs(); renderStatus();
+  return t;
 }
 async function closeTab(id) {
   const t = tabs.find((x) => x.id === id); if (!t) return;
@@ -859,7 +1100,10 @@ async function closeTab(id) {
     if (v !== t.content && !confirm('Simpan perubahan di ' + t.name + ' dulu? (OK = simpan, Batal = buang)')) {
       // buang
     } else if (v !== t.content) {
-      try { await invoke('write_text_file', { path: t.path, content: v }); } catch (e) { alert('Gagal simpan:\n' + e); return; }
+      if (!t.path) { if (!(await saveTabAs(t))) return; }
+      else {
+        try { await invoke('write_text_file', { path: t.path, content: v }); } catch (e) { alert('Gagal simpan:\n' + e); return; }
+      }
     }
   }
   tabs = tabs.filter((x) => x.id !== id);
@@ -875,25 +1119,26 @@ async function closeTab(id) {
     activeTabId = tabs.length ? tabs[tabs.length - 1].id : null;
     const next = activeTab();
     if (next) showTab(next);
-    else if (welcomeOpen) showWelcome();
-    else { $('editor-empty').style.display = 'none'; $('crumbs').textContent = 'Tidak ada file terbuka'; }
+    else { clearEditorArea(); showWelcome(); }
   }
   renderTabs(); renderStatus();
 }
 async function closeAllTabs() {
   const ids = tabs.map((t) => t.id);
   for (const id of ids) { await closeTab(id); if (!tabs.find((t) => t.id === id)) continue; else break; }
-  if (!tabs.length && welcomeOpen) showWelcome();
+  if (!tabs.length) { clearEditorArea(); showWelcome(); }
   renderTabs(); renderStatus();
 }
 function renderStatus() {
   const t = activeTab();
-  $('st-lang').textContent = t ? t.language : 'Plain Text';
+  // v2.6: kalau tidak ada file terbuka, status bar di-reset (bahasa,
+  // kata/baris/karakter, Ln/Col kosong) — jangan tampilkan sisa file lama.
+  $('st-lang').textContent = t ? t.language : '';
   $('st-model').textContent = 'Model: ' + modelName(settings.model);
-  const txt = t ? (t.draft != null ? t.draft : t.content) : '';
+  const txt = t ? (t.draft != null ? t.draft : (t.content || '')) : '';
   const words = txt.trim() ? txt.trim().split(/\s+/).length : 0;
   $('st-words').textContent = t ? (words + ' kata · ' + txt.split('\n').length + ' baris · ' + txt.length + ' karakter') : '';
-  if (!t) $('st-pos').textContent = 'Ln 1, Col 1';
+  if (!t) $('st-pos').textContent = '';
   // v2.5: jumlah masalah file aktif dari marker Monaco (error + warning).
   let problems = 0, errs = 0, warns = 0;
   if (t && monacoReady && editor) {
@@ -1015,6 +1260,10 @@ async function loadTree(container, path, depth) {
     el.className = 'tree-item ' + (en.is_dir ? 'dir' : 'file');
     el.innerHTML = (en.is_dir ? '<span class="chev">▸</span>' : '<span class="chev"></span>') + fileIconSvg(en.name, en.is_dir) + '<span>' + escapeHtml(en.name) + '</span>';
     el.title = en.path;
+    if (!en.is_dir) {
+      el.draggable = true;
+      el.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/luminacode-path', en.path); });
+    }
     el.onclick = async () => {
       if (en.is_dir) {
         const kids = el.nextSibling;
@@ -1031,7 +1280,7 @@ async function setRootFolder(path) {
   rootFolder = path; localStorage.setItem('luminacode.rootFolder', path);
   addRecentFolder(path);
   refreshGitInfo();
-  if (termStarted && xterm) termWrite('cd "' + path.replace(/"/g, '') + '"\r');
+  const at = activeTerminal(); if (at && at.alive) termWrite('cd "' + path.replace(/"/g, '') + '"\r');
   $('folder-name').textContent = path.split(/[\\/]/).filter(Boolean).pop() || path;
   $('folder-chev').textContent = '▾';
   $('explorer-empty').classList.add('hidden');
@@ -1120,32 +1369,56 @@ function closeSymbolPalette() { $('symbol-modal').classList.add('hidden'); if (e
 // semua shortcut di app; dipakai modal + (di README) dokumentasi.
 const SHORTCUTS = [
   ['Umum', [
-    ['Show All Commands', 'Ctrl+Shift+P / Ctrl+P'],
+    ['Show All Commands', 'Ctrl+Shift+P'],
+    ['Quick Open (Go to File)', 'Ctrl+P / Ctrl+T'],
     ['Go to Line', 'Ctrl+G'],
     ['Go to Symbol', 'Ctrl+Shift+O'],
+    ['Recent Projects', 'Ctrl+R'],
+    ['AI Chat', 'Ctrl+L'],
     ['Keyboard Shortcuts (daftar ini)', 'Ctrl+K Ctrl+S'],
     ['Color Theme', 'Ctrl+K Ctrl+T'],
     ['Zen Mode', 'Ctrl+K Z'],
   ]],
   ['File', [
+    ['New Text File (Untitled)', 'Ctrl+N'],
+    ['New Window', 'Ctrl+Shift+N'],
     ['Simpan File (Ctrl+S)', 'Ctrl+S'],
-    ['Simpan Semua File', 'Ctrl+Shift+S'],
+    ['Simpan Semua File', 'Ctrl+K S / Ctrl+Shift+S'],
+    ['Save As...', 'File > Save As...'],
     ['Buka File', 'Ctrl+O'],
     ['Buka Folder', 'Ctrl+K Ctrl+O'],
-    ['Tutup Tab', 'Ctrl+W (tombol × di tab)'],
+    ['Tutup Tab', 'Ctrl+W'],
+    ['Tutup Semua Tab', 'File > Close All Tabs'],
     ['Split Editor', 'Ctrl+\\'],
   ]],
   ['Edit', [
     ['Find', 'Ctrl+F'],
     ['Replace', 'Ctrl+H'],
+    ['Find in Files', 'Ctrl+Shift+F'],
+    ['Replace in Files', 'Ctrl+Shift+H'],
     ['Format Document', 'Shift+Alt+F'],
+    ['Toggle Line Comment', 'Ctrl+/'],
+    ['Toggle Block Comment', 'Shift+Alt+A'],
+    ['Delete Line', 'Ctrl+Shift+K'],
+    ['Copy Line Up / Down', 'Shift+Alt+↑ / ↓'],
+    ['Move Line Up / Down', 'Alt+↑ / ↓'],
+    ['Add Cursor Above / Below', 'Ctrl+Alt+↑ / ↓'],
     ['Undo / Redo', 'Ctrl+Z / Ctrl+Y'],
     ['Select All', 'Ctrl+A'],
+    ['Add Selection to Next Find Match', 'Ctrl+D'],
+  ]],
+  ['Navigasi', [
+    ['Go to Definition', 'F12'],
+    ['Go to References', 'Shift+F12'],
+    ['Next / Previous Problem', 'F8 / Shift+F8'],
+    ['Toggle Word Wrap', 'Alt+Z'],
   ]],
   ['Tampilan', [
     ['Zoom In / Zoom Out / Reset', 'Ctrl+= / Ctrl+- / Ctrl+0'],
     ['Toggle Terminal', 'Ctrl+`'],
     ['New Terminal', 'Ctrl+Shift+`'],
+    ['Split Terminal', 'Ctrl+Shift+5'],
+    ['Problems / Output / Debug Console', 'Ctrl+Shift+M / U / Y'],
     ['Explorer / Search / Source Control / Run / Extensions', 'Ctrl+Shift+E / F / G / D / X'],
     ['Settings', 'Ctrl+,'],
     ['Toggle Primary Side Bar', 'Ctrl+B'],
@@ -1177,6 +1450,18 @@ const COMMANDS = [
   { id: 'new-file', label: 'File Baru (di folder aktif)', run: createNewFile },
   { id: 'close-tab', label: 'Tutup Tab Aktif', run: () => closeTab(activeTabId) },
   { id: 'close-all', label: 'Tutup Semua Tab', run: closeAllTabs },
+  { id: 'close-tab-w', label: 'Tutup Tab Aktif (Ctrl+W)', run: () => closeTab(activeTabId) },
+  { id: 'new-window', label: 'New Window (Ctrl+Shift+N)', run: openNewWindow },
+  { id: 'save-as', label: 'Save As...', run: () => { const t = activeTab(); if (t) saveTabAs(t); } },
+  { id: 'revert', label: 'Revert File', run: revertActiveFile },
+  { id: 'quickopen', label: 'Go to File... (Ctrl+P)', run: openQuickFile },
+  { id: 'recent-projects', label: 'Recent Projects (Ctrl+R)', run: openRecentProjects },
+  { id: 'ai-chat', label: 'AI Chat (Ctrl+L)', run: openAiPanel },
+  { id: 'new-chat', label: 'AI: New Chat', run: newChat },
+  { id: 'split-term', label: 'Split Terminal (Ctrl+Shift+5)', run: splitTerminalAction },
+  { id: 'problems-panel', label: 'Tampilkan Problems (Ctrl+Shift+M)', run: () => { const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('problems'); renderProblems(); } },
+  { id: 'output-panel', label: 'Tampilkan Output (Ctrl+Shift+U)', run: () => { const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('output'); } },
+  { id: 'debug-panel', label: 'Tampilkan Debug Console (Ctrl+Shift+Y)', run: () => { const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('debug'); } },
   { id: 'welcome', label: 'Buka Welcome Page', run: openWelcomePage },
   { id: 'goto', label: 'Go to Line… (Ctrl+G)', run: openGoToLine },
   { id: 'symbol', label: 'Go to Symbol… (Ctrl+Shift+O)', run: openSymbolPalette },
@@ -1258,6 +1543,13 @@ function openGoToLine() {
 }
 function closeGoToLine() { $('gotoline').classList.add('hidden'); if (editor) editor.focus(); }
 async function createNewFile() {
+  // v2.6: Ctrl+N / File > New Text File = tab Untitled ala VS Code
+  // (tanpa prompt nama; Save pertama kali = Save As).
+  createUntitledTab();
+  if (editor) editor.focus();
+}
+// Buat file BARU di disk (prompt nama) — dipakai tombol New File di Explorer.
+async function createNewFileOnDisk() {
   if (!rootFolder) { alert('Buka folder dulu.'); return; }
   const name = prompt('Nama file baru:', 'baru.txt'); if (!name) return;
   const path = rootFolder.replace(/[\\/]$/, '') + '\\' + name;
@@ -1277,17 +1569,29 @@ async function openFileFlow() {
 }
 
 // ---------- Menu bar (File/Edit/Selection/View/Go/Run/Terminal/Help) ----------
+// v2.6: menu lengkap ala VS Code. Aturan: TIDAK ADA tombol dummy —
+// item yang belum bisa jalan beneran tampil DISABLED dengan catatan jelas
+// (opts.disabled + opts.note), atau tidak ada sama sekali.
+// opts = {check: bool|fn, disabled: bool, note: string}.
 const MENUS = {
   file: [
-    ['New File', 'Ctrl+N', createNewFile],
-    ['Open Folder…', 'Ctrl+K Ctrl+O', openFolderFlow],
-    ['Open File…', 'Ctrl+O', openFileFlow],
+    ['New Text File', 'Ctrl+N', () => createUntitledTab()],
+    ['New File...', null, () => createNewFileOnDisk()],
+    ['New Window', 'Ctrl+Shift+N', () => openNewWindow()],
+    ['—'],
+    ['Open File...', 'Ctrl+O', openFileFlow],
+    ['Open Folder...', 'Ctrl+K Ctrl+O', openFolderFlow],
     ['—'],
     ['Save', 'Ctrl+S', () => saveActiveTab()],
+    ['Save As...', null, () => { const t = activeTab(); if (t) saveTabAs(t); }],
     ['Save All', 'Ctrl+Shift+S', saveAllTabs],
+    ['Auto Save', null, () => { settings.autoSave = !settings.autoSave; saveSettings(); syncSettingsForm(); renderStatus(); flashSaveMsg(settings.autoSave ? 'Auto Save ON' : 'Auto Save OFF'); }, { check: () => settings.autoSave }],
+    ['Revert File', null, () => revertActiveFile()],
     ['—'],
-    ['Close Tab', null, () => closeTab(activeTabId)],
+    ['Close Editor', 'Ctrl+W', () => closeTab(activeTabId)],
     ['Close All Tabs', null, closeAllTabs],
+    ['Close Folder', null, () => closeFolder()],
+    ['Close Window', null, () => closeWindowApp()],
     ['—'],
     ['Welcome Page', null, openWelcomePage],
   ],
@@ -1295,24 +1599,45 @@ const MENUS = {
     ['Undo', 'Ctrl+Z', () => editor && editor.trigger('menu', 'undo', null)],
     ['Redo', 'Ctrl+Y', () => editor && editor.trigger('menu', 'redo', null)],
     ['—'],
+    ['Cut', 'Ctrl+X', () => editor && editor.trigger('menu', 'editor.action.clipboardCutAction', null)],
+    ['Copy', 'Ctrl+C', () => editor && editor.trigger('menu', 'editor.action.clipboardCopyAction', null)],
+    ['Paste', 'Ctrl+V', () => editor && editor.trigger('menu', 'editor.action.clipboardPasteAction', null)],
+    ['—'],
     ['Find', 'Ctrl+F', () => editor && editor.getAction('actions.find')?.run()],
     ['Replace', 'Ctrl+H', () => editor && editor.getAction('editor.action.startFindReplaceAction')?.run()],
+    ['Find in Files', 'Ctrl+Shift+F', () => { showPanel('search'); $('search-input').focus(); }],
+    ['Replace in Files', 'Ctrl+Shift+H', () => { showPanel('search'); const r = $('search-replace'); if (r) r.focus(); }],
     ['—'],
+    ['Toggle Line Comment', 'Ctrl+/', () => toggleLineComment()],
+    ['Toggle Block Comment', 'Shift+Alt+A', () => toggleBlockComment()],
     ['Format Document', 'Shift+Alt+F', formatDocument],
+    ['Delete Line', 'Ctrl+Shift+K', () => editor && editor.trigger('menu', 'editor.action.deleteLines', null)],
   ],
   selection: [
     ['Select All', 'Ctrl+A', () => editor && editor.getAction('editor.action.selectAll')?.run()],
+    ['Add Cursor Above', 'Ctrl+Alt+↑', () => editor && editor.trigger('menu', 'editor.action.insertCursorAbove', null)],
+    ['Add Cursor Below', 'Ctrl+Alt+↓', () => editor && editor.trigger('menu', 'editor.action.insertCursorBelow', null)],
     ['Copy Line Up', 'Shift+Alt+↑', () => editor && editor.getAction('editor.action.copyLinesUpAction')?.run()],
+    ['Copy Line Down', 'Shift+Alt+↓', () => editor && editor.getAction('editor.action.copyLinesDownAction')?.run()],
+    ['Move Line Up', 'Alt+↑', () => editor && editor.getAction('editor.action.moveLinesUpAction')?.run()],
     ['Move Line Down', 'Alt+↓', () => editor && editor.getAction('editor.action.moveLinesDownAction')?.run()],
   ],
   view: [
-    ['Command Palette…', 'Ctrl+Shift+P', () => openPalette()],
+    ['Command Palette...', 'Ctrl+Shift+P', () => openPalette()],
+    ['Quick Open...', 'Ctrl+P', () => openQuickFile()],
+    ['—'],
     ['Explorer', 'Ctrl+Shift+E', () => showPanel('explorer')],
     ['Search', 'Ctrl+Shift+F', () => showPanel('search')],
     ['Source Control', 'Ctrl+Shift+G', () => showPanel('scm')],
     ['Run and Debug', 'Ctrl+Shift+D', () => showPanel('run')],
     ['Extensions', 'Ctrl+Shift+X', () => showPanel('extensions')],
-    ['Toggle Terminal', 'Ctrl+`', toggleTerminal],
+    ['—'],
+    ['Problems', 'Ctrl+Shift+M', () => { const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('problems'); renderProblems(); }],
+    ['Output', 'Ctrl+Shift+U', () => { const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('output'); }],
+    ['Debug Console', 'Ctrl+Shift+Y', () => { const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('debug'); }],
+    ['Terminal', 'Ctrl+`', toggleTerminal],
+    ['AI Chat', 'Ctrl+L', () => openAiPanel()],
+    ['—'],
     ['Toggle Primary Side Bar', 'Ctrl+B', toggleSidebar],
     ['Toggle Secondary Side Bar', 'Ctrl+Alt+B', () => toggleSecondary()],
     ['Toggle Panel', null, toggleBottomPanel],
@@ -1322,8 +1647,8 @@ const MENUS = {
     ['Zoom Out', 'Ctrl+-', zoomOut],
     ['Zoom Reset', 'Ctrl+0', zoomReset],
     ['—'],
-    ['Toggle Word Wrap', null, () => { settings.wordWrap = !settings.wordWrap; saveSettings(); applyEditorOptions(); syncSettingsForm(); }],
-    ['Toggle Minimap', null, () => { settings.minimap = !settings.minimap; saveSettings(); applyEditorOptions(); syncSettingsForm(); }],
+    ['Toggle Word Wrap', 'Alt+Z', () => { settings.wordWrap = !settings.wordWrap; saveSettings(); applyEditorOptions(); syncSettingsForm(); }, { check: () => settings.wordWrap }],
+    ['Toggle Minimap', null, () => { settings.minimap = !settings.minimap; saveSettings(); applyEditorOptions(); syncSettingsForm(); }, { check: () => settings.minimap }],
     ['—'],
     ['Color Theme: Dark Modern', null, () => applyTheme('dark-modern')],
     ['Color Theme: Dark+', null, () => applyTheme('dark-plus')],
@@ -1333,41 +1658,115 @@ const MENUS = {
     ['Color Theme: Light+', null, () => applyTheme('light-plus')],
   ],
   go: [
-    ['Go to Line…', 'Ctrl+G', openGoToLine],
-    ['Go to Symbol…', 'Ctrl+Shift+O', openSymbolPalette],
-    ['Go to File…', 'Ctrl+P', () => openPalette()],
+    ['Go to File...', 'Ctrl+P', () => openQuickFile()],
+    ['Go to Line...', 'Ctrl+G', openGoToLine],
+    ['Go to Symbol...', 'Ctrl+Shift+O', openSymbolPalette],
+    ['Go to Symbol in Workspace...', 'Ctrl+T', () => openQuickFile()],
+    ['—'],
+    ['Go to Definition', 'F12', () => editor && editor.getAction('editor.action.revealDefinition')?.run()],
+    ['Go to References', 'Shift+F12', () => editor && editor.getAction('editor.action.referenceSearch.trigger')?.run()],
+    ['—'],
+    ['Next Problem', 'F8', () => goToProblem(1)],
+    ['Previous Problem', 'Shift+F8', () => goToProblem(-1)],
   ],
   run: [
-    ['Run File', null, runActiveFile],
-    ['Start Debugging', 'F5', runActiveFile],
+    ['Run File', 'Ctrl+Shift+B', runActiveFile],
+    ['Start Debugging', 'F5', null, { disabled: true, note: 'Debugging dengan breakpoint belum didukung di LuminaCode — pakai Run File (jalan di terminal).' }],
   ],
   terminal: [
-    ['New Terminal', 'Ctrl+Shift+`', newTerminal],
-    ['Kill Terminal', null, killTerminal],
+    ['New Terminal', 'Ctrl+Shift+`', () => newTerminal()],
+    ['New Terminal: PowerShell', null, () => newTerminal('powershell')],
+    ['New Terminal: cmd', null, () => newTerminal('cmd')],
+    ['New Terminal: Git Bash', null, () => newTerminal('gitbash')],
+    ['Split Terminal', 'Ctrl+Shift+5', () => splitTerminalAction()],
+    ['—'],
+    ['Rename Terminal', null, () => { const t = activeTerminal(); if (t) renameTerminal(t.id); }],
+    ['Kill Terminal', null, () => killTerminal()],
+    ['Clear Terminal', null, () => clearTerminal()],
+    ['Restart Terminal', null, () => restartTerminal()],
     ['Toggle Terminal', 'Ctrl+`', toggleTerminal],
-    ['Restart Terminal', null, restartTerminal],
+    ['—'],
+    ['Default Profile: PowerShell', null, () => setTermShell('powershell'), { check: () => termShell === 'powershell' }],
+    ['Default Profile: cmd', null, () => setTermShell('cmd'), { check: () => termShell === 'cmd' }],
+    ['Default Profile: Git Bash', null, () => setTermShell('gitbash'), { check: () => termShell === 'gitbash' }],
   ],
   help: [
     ['Show All Commands', null, () => openPalette()],
     ['Keyboard Shortcuts', 'Ctrl+K Ctrl+S', openShortcutsModal],
-    ['About LuminaCode', null, () => alert('LuminaCode 2.5.12.2026\nEditor super ringan gaya VS Code (Tauri + Rust).\nReferensi tampilan: vscode.dev (Dark Modern).\nAI: 9router, 6 model CodePad.\nIntelliSense: provider Monaco (tanpa language server).\nmarked.js + xterm.js di-bundle lokal.')],
+    ['Welcome Page', null, openWelcomePage],
+    ['About LuminaCode', null, () => alert('LuminaCode 2.6.12.2026\nEditor super ringan gaya VS Code (Tauri + Rust).\nReferensi tampilan: vscode.dev (Dark Modern).\nAI: 9router, 6 model CodePad.\nIntelliSense: provider Monaco (tanpa language server).\nmarked.js + xterm.js di-bundle lokal.\nRAM idle target 100–180 MB — tanpa Electron, tanpa language server.')],
   ],
 };
 let openMenuName = null;
+// opts.check boleh boolean atau fungsi (dievaluasi saat menu dibuka).
+function menuCheckHtml(opts) {
+  if (!opts || !('check' in opts)) return '';
+  const v = typeof opts.check === 'function' ? opts.check() : opts.check;
+  return v ? '<span class="menu-check">\u2713</span>' : '';
+}
+// v2.6: popup menu generik (dipakai menu ⋯ terminal & chat, menu "+" terminal).
+// items: [label, kbd, run, opts?] — label '—' = separator,
+// opts = {check: bool, disabled: bool}.
+function showPopup(items, x, y) {
+  const dd = $('popup-menu'); if (!dd) return;
+  dd.innerHTML = '';
+  items.forEach(([label, kbd, run, opts]) => {
+    if (label === '—') { const sep = document.createElement('div'); sep.className = 'menu-sep'; dd.appendChild(sep); return; }
+    const row = document.createElement('div');
+    row.className = 'menu-row' + ((opts && opts.disabled) ? ' disabled' : '');
+    row.innerHTML = menuCheckHtml(opts) + '<span>' + escapeHtml(label) + '</span>' + (kbd ? '<span class="kbd">' + escapeHtml(kbd) + '</span>' : '');
+    if (!(opts && opts.disabled)) row.onclick = () => { hidePopup(); if (run) run(); };
+    dd.appendChild(row);
+  });
+  dd.style.left = Math.max(4, Math.min(x, window.innerWidth - 280)) + 'px';
+  dd.style.top = Math.max(4, Math.min(y, window.innerHeight - items.length * 30 - 24)) + 'px';
+  dd.classList.remove('hidden');
+}
+function hidePopup() { const dd = $('popup-menu'); if (dd) dd.classList.add('hidden'); }
 function openMenu(name, btn) {
   const dd = $('menu-dropdown');
   if (openMenuName === name) { closeMenu(); return; }
   openMenuName = name;
   document.querySelectorAll('.menu-item').forEach((b) => b.classList.toggle('open', b.dataset.menu === name));
   dd.innerHTML = '';
-  MENUS[name].forEach(([label, kbd, run]) => {
+  MENUS[name].forEach(([label, kbd, run, opts]) => {
     if (label === '—') { const sep = document.createElement('div'); sep.className = 'menu-sep'; dd.appendChild(sep); return; }
     const row = document.createElement('div');
-    row.className = 'menu-row';
-    row.innerHTML = '<span>' + escapeHtml(label) + '</span>' + (kbd ? '<span class="kbd">' + escapeHtml(kbd) + '</span>' : '');
-    row.onclick = () => { closeMenu(); if (run) run(); };
+    row.className = 'menu-row' + ((opts && opts.disabled) ? ' disabled' : '');
+    row.innerHTML = menuCheckHtml(opts) + '<span>' + escapeHtml(label) + '</span>' + (kbd ? '<span class="kbd">' + escapeHtml(kbd) + '</span>' : '');
+    if (opts && opts.disabled) row.title = opts.note || 'Belum didukung di LuminaCode.';
+    else row.onclick = () => { closeMenu(); if (run) run(); };
     dd.appendChild(row);
   });
+  // Item dinamis: Open Recent (File) + tema kustom Open VSX (View).
+  if (name === 'file') {
+    const recents = getRecentFolders();
+    if (recents.length) {
+      const sep = document.createElement('div'); sep.className = 'menu-sep'; dd.appendChild(sep);
+      const head = document.createElement('div'); head.className = 'menu-row disabled'; head.innerHTML = '<span>Open Recent</span>'; dd.appendChild(head);
+      recents.forEach((p) => {
+        const row = document.createElement('div');
+        row.className = 'menu-row';
+        row.innerHTML = '<span>' + escapeHtml(p.split(/[\\/]/).filter(Boolean).pop() || p) + '</span><span class="kbd">' + escapeHtml(p.length > 40 ? '…' + p.slice(-39) : p) + '</span>';
+        row.onclick = () => { closeMenu(); setRootFolder(p); };
+        dd.appendChild(row);
+      });
+    }
+  }
+  if (name === 'view') {
+    const ids = Object.keys(customThemes);
+    if (ids.length) {
+      const sep = document.createElement('div'); sep.className = 'menu-sep'; dd.appendChild(sep);
+      const head = document.createElement('div'); head.className = 'menu-row disabled'; head.innerHTML = '<span>Custom Themes (Open VSX)</span>'; dd.appendChild(head);
+      ids.forEach((id) => {
+        const row = document.createElement('div');
+        row.className = 'menu-row';
+        row.innerHTML = menuCheckHtml({ check: settings.theme === id }) + '<span>' + escapeHtml(customThemes[id].label || id) + '</span>';
+        row.onclick = () => { closeMenu(); applyTheme(id); };
+        dd.appendChild(row);
+      });
+    }
+  }
   const r = btn.getBoundingClientRect();
   dd.style.left = r.left + 'px'; dd.style.top = (r.bottom + 2) + 'px';
   dd.classList.remove('hidden');
@@ -1377,8 +1776,177 @@ document.querySelectorAll('.menu-item').forEach((b) => {
   b.onclick = (e) => { e.stopPropagation(); openMenu(b.dataset.menu, b); };
   b.onmouseenter = () => { if (openMenuName && openMenuName !== b.dataset.menu) openMenu(b.dataset.menu, b); };
 });
-document.addEventListener('click', (e) => { if (openMenuName && !e.target.closest('#menu-dropdown') && !e.target.closest('.menu-item')) closeMenu(); });
+document.addEventListener('click', (e) => {
+  if (openMenuName && !e.target.closest('#menu-dropdown') && !e.target.closest('.menu-item')) closeMenu();
+  if (!e.target.closest('#popup-menu') && !e.target.closest('.chat-item-menu') && !e.target.closest('#btn-term-new-menu') && !e.target.closest('.term-list-item')) hidePopup();
+  if (!e.target.closest('#ai-model-menu') && !e.target.closest('#ai-model-btn') && !e.target.closest('#ai-model-chip')) closeModelMenu();
+});
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
+
+// ---------- Aksi menu v2.6 ----------
+function getTauriWindow() {
+  try {
+    if (window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow) {
+      return window.__TAURI__.window.getCurrentWindow();
+    }
+  } catch (e) {}
+  return null;
+}
+async function closeWindowApp() {
+  const w = getTauriWindow();
+  if (w) { try { await w.close(); return; } catch (e) {} }
+  window.close();
+}
+function openAiPanel() { showPanel('ai'); }
+async function openNewWindow() {
+  // Folder aktif diteruskan ke jendela baru lewat localStorage sekali-pakai.
+  if (rootFolder) { try { localStorage.setItem('luminacode.openFolderOnce', rootFolder); } catch (e) {} }
+  try { await invoke('new_window', {}); logOutput('Jendela baru dibuka.'); }
+  catch (e) { alert('Gagal buka jendela baru:\n' + e); }
+}
+function closeFolder() {
+  rootFolder = '';
+  localStorage.setItem('luminacode.rootFolder', '');
+  $('folder-name').textContent = 'No Folder Opened';
+  $('explorer-empty').classList.remove('hidden');
+  $('tree').innerHTML = '';
+  gitState = null; refreshGitInfo();
+  renderStatus();
+}
+async function revertActiveFile() {
+  const t = activeTab();
+  if (!t || !t.path || t.preview) { flashSaveMsg('Tidak ada file untuk di-revert.'); return; }
+  if (t.dirty && !confirm('Buang perubahan belum disimpan di ' + t.name + ' dan muat ulang dari disk?')) return;
+  try {
+    const c = await invoke('read_text_file', { path: t.path });
+    t.content = c; t.draft = null; t.dirty = false;
+    showTab(t); renderTabs(); renderStatus();
+    logOutput('Revert: ' + t.path);
+  } catch (e) { alert('Gagal revert:\n' + e); }
+}
+function toggleLineComment() { if (editor) { const a = editor.getAction('editor.action.commentLine'); if (a) a.run(); } }
+function toggleBlockComment() { if (editor) { const a = editor.getAction('editor.action.blockComment'); if (a) a.run(); } }
+function goToProblem(dir) {
+  const t = activeTab();
+  if (!t || !monacoReady || !editor) { flashSaveMsg('Tidak ada file aktif.'); return; }
+  let markers = [];
+  try { const model = editor.getModel(); if (model) markers = monaco.editor.getModelMarkers({ resource: model.uri }); } catch (e) {}
+  if (!markers.length) { flashSaveMsg('Tidak ada problem di file ini.'); return; }
+  markers.sort((a, b) => a.startLineNumber - b.startLineNumber || a.startColumn - b.startColumn);
+  const pos = editor.getPosition();
+  let target = null;
+  if (dir > 0) target = markers.find((m) => m.startLineNumber > pos.lineNumber || (m.startLineNumber === pos.lineNumber && m.startColumn > pos.column)) || markers[0];
+  else { const prev = markers.filter((m) => m.startLineNumber < pos.lineNumber || (m.startLineNumber === pos.lineNumber && m.startColumn < pos.column)); target = prev.length ? prev[prev.length - 1] : markers[markers.length - 1]; }
+  window.goToLine(target.startLineNumber);
+  editor.setPosition({ lineNumber: target.startLineNumber, column: target.startColumn });
+}
+
+// ---------- Quick Open (Ctrl+P / Ctrl+T) + Recent Projects (Ctrl+R) ----------
+async function openQuickFile() {
+  await ensureWorkspaceScan();
+  $('quickopen-modal').classList.remove('hidden');
+  const input = $('quickopen-input'); input.value = ''; renderQuickOpenList('');
+  input.focus();
+}
+function renderQuickOpenList(q) {
+  const list = $('quickopen-list'); if (!list) return;
+  const query = (q || '').trim().toLowerCase();
+  const files = [...tabs.filter((t) => t.path).map((t) => ({ path: t.path, name: t.name }))];
+  workspaceFiles.forEach((f) => { if (!files.some((x) => x.path === f.path)) files.push(f); });
+  const items = files.filter((f) => !query || f.name.toLowerCase().includes(query) || f.path.toLowerCase().includes(query)).slice(0, 50);
+  list.innerHTML = '';
+  if (!items.length) { list.innerHTML = '<div class="hint" style="padding:8px">' + (rootFolder ? 'Tidak ada file yang cocok.' : 'Buka folder dulu untuk Quick Open.') + '</div>'; }
+  items.forEach((f, i) => {
+    const el = document.createElement('div');
+    el.className = 'cmd' + (i === 0 ? ' sel' : '');
+    el.innerHTML = fileIconSvg(f.name) + '<span>' + escapeHtml(f.name) + '</span><span class="mid">' + escapeHtml(f.path) + '</span>';
+    el.onclick = () => { closeQuickFile(); openFile(f.path); };
+    list.appendChild(el);
+  });
+  list._items = items;
+}
+function closeQuickFile() { $('quickopen-modal').classList.add('hidden'); if (editor) editor.focus(); }
+function openRecentProjects() {
+  const list = $('recent-list'); list.innerHTML = '';
+  const recents = getRecentFolders();
+  if (!recents.length) list.innerHTML = '<div class="hint" style="padding:8px">Belum ada project yang pernah dibuka.</div>';
+  recents.forEach((p) => {
+    const el = document.createElement('div');
+    el.className = 'cmd';
+    el.innerHTML = folderIconSvg() + '<span>' + escapeHtml(p) + '</span>';
+    el.onclick = () => { $('recent-modal').classList.add('hidden'); setRootFolder(p); };
+    list.appendChild(el);
+  });
+  $('recent-modal').classList.remove('hidden');
+}
+
+// ---------- Tema kustom dari Open VSX (v2.6) ----------
+// Konversi warna tema VS Code -> variabel CSS LuminaCode + aturan Monaco.
+const OVSX_COLOR_MAP = {
+  'editor.background': '--bg-editor', 'editor.foreground': '--fg-editor',
+  'sideBar.background': '--bg-sidebar', 'activityBar.background': '--bg-activity',
+  'tab.activeBackground': '--bg-editor', 'tab.inactiveBackground': '--bg-tab-inactive',
+  'statusBar.background': '--bg-status', 'statusBar.foreground': '--status-fg',
+  'titleBar.activeBackground': '--bg-titlebar', 'editorWidget.background': '--bg-menu',
+  'input.background': '--bg-input', 'button.background': '--bg-button',
+};
+function ovsxThemeToLumina(themeJson, label) {
+  const colors = (themeJson && themeJson.colors) || {};
+  const cssVars = {};
+  for (const k in OVSX_COLOR_MAP) {
+    const v = OVSX_COLOR_MAP[k];
+    if (v && colors[k]) cssVars[v] = colors[k];
+  }
+  if (colors['button.background']) { cssVars['--accent'] = colors['button.background']; cssVars['--accent-focus'] = colors['button.background']; }
+  if (colors['editor.foreground']) cssVars['--fg'] = colors['editor.foreground'];
+  const rules = [];
+  const tokenColors = (themeJson && themeJson.tokenColors) || [];
+  tokenColors.forEach((tc) => {
+    if (!tc.scope || !tc.settings) return;
+    const scopes = Array.isArray(tc.scope) ? tc.scope : String(tc.scope).split(',');
+    scopes.forEach((s) => {
+      const scope = s.trim();
+      const token = scope.includes('comment') ? 'comment' : scope.includes('string') ? 'string' : scope.includes('keyword') ? 'keyword' : (scope.includes('number') || scope.includes('constant.numeric')) ? 'number' : (scope.includes('type') || scope.includes('entity.name.type')) ? 'type' : scope.includes('entity.name.function') ? 'function' : null;
+      if (!token) return;
+      const fg = (tc.settings.foreground || '').replace('#', '');
+      if (fg) rules.push({ token, foreground: fg, fontStyle: tc.settings.fontStyle || undefined });
+    });
+  });
+  const monaco = {
+    base: (themeJson && themeJson.type === 'light') ? 'vs' : 'vs-dark',
+    inherit: true, rules,
+    colors: { 'editor.background': colors['editor.background'] || '#1f1f1f', 'editor.foreground': colors['editor.foreground'] || '#cccccc' },
+  };
+  return { label: label || 'Custom Theme', cssVars, monaco };
+}
+function persistCustomThemes() { try { localStorage.setItem('luminacode.customThemes', JSON.stringify(customThemes)); } catch (e) {} }
+// Snippet pack Open VSX -> completion provider Monaco (tanpa extension host).
+let snippetDisposables = [];
+function applySnippetProvider() {
+  snippetDisposables.forEach((d) => { try { d.dispose(); } catch (e) {} });
+  snippetDisposables = [];
+  if (typeof monaco === 'undefined' || !monacoReady || !settings.intellisense) return;
+  Object.keys(installedSnippets).forEach((lang) => {
+    const items = installedSnippets[lang] || [];
+    if (!items.length) return;
+    try {
+      snippetDisposables.push(monaco.languages.registerCompletionItemProvider(lang, {
+        provideCompletionItems(model, position) {
+          const word = model.getWordUntilPosition(position);
+          const range = { startLineNumber: position.lineNumber, endLineNumber: position.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn };
+          return { suggestions: items.map((s) => ({
+            label: s.label || s.prefix, kind: monaco.languages.CompletionItemKind.Snippet,
+            insertText: Array.isArray(s.body) ? s.body.join('\n') : String(s.body || ''),
+            insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+            detail: (s.description || 'Snippet (Open VSX)') + ' — ' + (s.prefix || ''),
+            range, filterText: s.prefix || s.label,
+          })) };
+        },
+      }));
+    } catch (e) { /* bahasa tidak dikenal Monaco — lewati */ }
+  });
+}
+function persistSnippets() { try { localStorage.setItem('luminacode.snippets', JSON.stringify(installedSnippets)); } catch (e) {} }
 
 // ---------- Panel switching ----------
 const LEFT_PANELS = ['explorer', 'search', 'scm', 'run', 'extensions', 'account', 'settings'];
@@ -1419,9 +1987,15 @@ function syncSettingsForm() {
     fsSel.appendChild(o);
   }
   fsSel.value = String(settings.fontSize);
-  $('set-theme').value = settings.theme;
+  const thSel = $('set-theme');
+  if (customThemes[settings.theme] && ![...thSel.options].some((o) => o.value === settings.theme)) {
+    const o = document.createElement('option');
+    o.value = settings.theme; o.textContent = (customThemes[settings.theme].label || settings.theme) + ' (Open VSX)';
+    thSel.appendChild(o);
+  }
+  thSel.value = settings.theme;
   fillModelSelect($('set-model'));
-  fillModelSelect($('ai-model'));
+  syncModelPicker();
   renderStatus();
 }
 function readSettingsForm() {
@@ -1436,6 +2010,45 @@ function readSettingsForm() {
   settings.theme = $('set-theme').value;
   saveSettings(); applyTheme(settings.theme); applyIntelliSenseSetting();
 }
+// ---------- Model picker v2.6 (ganti BUG #2) ----------
+// Dulu: <select> native di panel AI — di Windows tampil putih/jelek dan
+// model aktif tidak jelas. Sekarang: tombol + menu popup ter-style gelap
+// ala VS Code, model aktif tampil di 3 tempat sekaligus: tombol picker
+// (bawah, dekat input), chip di header panel AI, dan status bar.
+// setModel() adalah SATU-SATUNYA jalur ganti model — semua tempat ikut
+// berubah, dan ai_chat selalu memakai settings.model yang aktif.
+function setModel(id, opts) {
+  if (!GPT_MODELS.some((m) => m.id === id)) return;
+  settings.model = id;
+  saveSettings();
+  syncModelPicker();
+  renderStatus();
+  if (!opts || !opts.silent) {
+    $('ai-status').textContent = 'Model aktif: ' + modelName(id);
+    logOutput('Model AI diganti: ' + modelName(id) + ' (' + id + ')');
+  }
+}
+function syncModelPicker() {
+  const label = modelName(settings.model);
+  const btn = $('ai-model-btn-label'); if (btn) btn.textContent = label;
+  const chip = $('ai-model-chip'); if (chip) chip.textContent = label;
+  const sel = $('set-model'); if (sel) sel.value = settings.model;
+}
+function toggleModelMenu() {
+  const menu = $('ai-model-menu'); if (!menu) return;
+  if (!menu.classList.contains('hidden')) { menu.classList.add('hidden'); return; }
+  menu.innerHTML = '';
+  GPT_MODELS.forEach((m) => {
+    const el = document.createElement('button');
+    el.className = 'ai-model-item' + (m.id === settings.model ? ' active' : '');
+    el.innerHTML = '<span class="check">' + (m.id === settings.model ? '✓' : '') + '</span><span>' + escapeHtml(m.name) + '</span><span class="mid">' + escapeHtml(m.id) + '</span>';
+    el.onclick = () => { setModel(m.id); menu.classList.add('hidden'); };
+    menu.appendChild(el);
+  });
+  menu.classList.remove('hidden');
+}
+function closeModelMenu() { const menu = $('ai-model-menu'); if (menu) menu.classList.add('hidden'); }
+
 async function refreshModels() {
   // v1.1: ini TES KONEKSI saja. Picker model tetap 6 model CodePad —
   // daftar dari GET /models TIDAK dipakai untuk picker.
@@ -1477,11 +2090,14 @@ function sanitizeAiHtml(html) {
   return tpl.innerHTML;
 }
 async function renderAiMarkdown(text) {
-  try { await loadMarked(); } catch (e) { return escapeHtml(text); }
-  let html;
-  try { html = marked.parse(text, { breaks: true, gfm: true }); }
-  catch (e) { return escapeHtml(text); }
-  try { return sanitizeAiHtml(html); }
+  // v2.6: JANGAN PERNAH kembalikan Markdown mentah sebagai teks polos.
+  // marked gagal/throw → fallbackMarkdown() bawaan (tetap ke-render).
+  try { await loadMarked(); } catch (e) { /* lanjut ke fallback */ }
+  if (window.marked && markedState === 'ok') {
+    try { return sanitizeAiHtml(marked.parse(text, { breaks: true, gfm: true })); }
+    catch (e) { /* jatuh ke fallback */ }
+  }
+  try { return sanitizeAiHtml(fallbackMarkdown(text)); }
   catch (e) { return escapeHtml(text); }
 }
 // Tombol Copy per blok kode di jawaban AI (tanpa emoji).
@@ -1513,6 +2129,36 @@ async function addChatMsg(role, text, isErr) {
   // RAM: DOM log dibatasi 100 pesan terakhir — pesan lama dibuang dari DOM.
   while (log.children.length > 100) log.removeChild(log.firstChild);
   log.scrollTop = log.scrollHeight;
+  updateAiGreeting();
+  return el;
+}
+// v2.6: sapaan ala Antigravity — tampil hanya kalau chat masih kosong.
+function updateAiGreeting() {
+  const g = $('ai-greeting'); if (!g) return;
+  g.style.display = $('chat-log').children.length ? 'none' : '';
+}
+// v2.6: animasi AI mengetik (typewriter) — jawaban muncul bertahap,
+// bukan sekaligus. Selama mengetik tampil teks polos + kursor; di akhir
+// diganti render Markdown penuh (tebal, kode, list).
+async function typeAiAnswer(text) {
+  const log = $('chat-log');
+  const el = document.createElement('div');
+  el.className = 'chat-msg ai typing';
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  const step = Math.max(4, Math.round(text.length / 120)); // ~120 langkah, ~2 detik
+  let shown = 0;
+  while (shown < text.length) {
+    shown = Math.min(text.length, shown + step);
+    el.textContent = text.slice(0, shown) + '▍';
+    log.scrollTop = log.scrollHeight;
+    await new Promise((r) => setTimeout(r, 16));
+  }
+  el.classList.remove('typing');
+  el.innerHTML = await renderAiMarkdown(text);
+  addCodeCopyButtons(el);
+  log.scrollTop = log.scrollHeight;
+  updateAiGreeting();
   return el;
 }
 // v1.2: indikator "Berpikir..." + timer selama menunggu jawaban 9router.
@@ -1547,48 +2193,372 @@ function largestCodeBlock(text) {
   if (!blocks.length) return null;
   return blocks.sort((a, b) => b.length - a.length)[0];
 }
+// v2.6: diff baris murni (LCS) — dipakai tes unit + fallback tampilan diff
+// kalau Monaco diff editor tidak tersedia. Baris: {type:' '|'+'|'-', text}.
+function computeLineDiff(oldText, newText) {
+  const a = oldText.split('\n'), b = newText.split('\n');
+  const n = a.length, m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const out = []; let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { out.push({ type: ' ', text: a[i] }); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({ type: '-', text: a[i] }); i++; }
+    else { out.push({ type: '+', text: b[j] }); j++; }
+  }
+  while (i < n) { out.push({ type: '-', text: a[i] }); i++; }
+  while (j < m) { out.push({ type: '+', text: b[j] }); j++; }
+  return out;
+}
 let aiBusy = false, aiGen = 0; // aiBusy: cegah kirim ganda; aiGen: buang jawaban basi kalau chat di-reset saat menunggu
 async function sendAi() {
   if (aiBusy) return;
-  const input = $('ai-input'); const q = input.value.trim(); if (!q) return;
+  const input = $('ai-input'); const qRaw = input.value.trim(); if (!qRaw) return;
   if (!settings.baseUrl || !settings.model) { await addChatMsg('ai', 'Isi Base URL + pilih Model dulu di Settings, lalu Tes Koneksi.', true); showPanel('settings'); return; }
   input.value = '';
-  let full = q;
-  const t = activeTab();
-  if ($('ai-include-file').checked && t && editor) {
-    full = 'File aktif: ' + t.name + ' (' + t.language + ')\n```' + t.language + '\n' + editor.getModel().getValue() + '\n```\n\nPertanyaan: ' + q;
+  closeModelMenu(); const mp = $('ai-mention-popup'); if (mp) mp.classList.add('hidden');
+  // v2.6: / perintah sederhana (dieksekusi lokal, bukan dikirim ke AI).
+  let q = qRaw;
+  if (q === '/clear') { newChat(); return; }
+  if (q === '/model') { toggleModelMenu(); return; }
+  if (q === '/file') { const t0 = activeTab(); if (t0 && t0.path) attachFileByPath(t0.path); return; }
+  let prefix = '';
+  if (q.startsWith('/explain')) prefix = 'Jelaskan kode berikut secara detail (tujuan, cara kerja, dan hal yang perlu diperhatikan):\n';
+  else if (q.startsWith('/fix')) prefix = 'Perbaiki error/bug pada kode berikut. Jelaskan penyebabnya lalu berikan kode yang sudah diperbaiki dalam blok kode:\n';
+  else if (q.startsWith('/test')) prefix = 'Buatkan unit test untuk kode berikut (jelaskan cara menjalankannya):\n';
+  if (prefix) q = q.replace(/^\/(explain|fix|test)\s*/, '');
+  let full = (prefix || '') + q;
+  // Lampiran (chip drag & drop / @) ikut terkirim sebagai konteks.
+  for (const a of aiAttachments) {
+    full += '\n\n--- Lampiran: ' + a.name + ' ---\n```\n' + (a.content || '') + '\n```';
   }
+  // @path yang diketik manual (bukan lewat popup) — coba baca filenya.
+  const atPaths = [...q.matchAll(/@([\w./\\-]+\.[\w]+)/g)].map((m) => m[1]);
+  for (const p of atPaths) {
+    if (aiAttachments.some((a) => a.path && a.path.endsWith(p))) continue;
+    try {
+      const c = await invoke('read_text_file', { path: p });
+      full += '\n\n--- File @' + p + ' ---\n```\n' + c.slice(0, 50000) + '\n```';
+    } catch (e) { /* path @ tidak ketemu — abaikan, AI tetap jawab */ }
+  }
+  const t = activeTab();
+  if ($('ai-include-file').checked && t && editor && !t.preview) {
+    full = 'File aktif: ' + t.name + ' (' + t.language + ')\n```' + t.language + '\n' + editor.getModel().getValue() + '\n```\n\nPertanyaan: ' + full;
+  }
+  aiAttachments = []; renderAttachments();
   chatHistory.push({ role: 'user', content: full }); trimChatHistory();
-  await addChatMsg('user', q);
+  await addChatMsg('user', qRaw);
   aiBusy = true; const gen = ++aiGen;
   $('btn-ai-send').disabled = true;
   showThinking();
+  logOutput('AI: tanya ke ' + modelName(settings.model) + ' (' + settings.model + ')');
   try {
     const answer = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: chatHistory.slice(-10) });
     if (gen !== aiGen) return; // chat sudah di-reset (+ Baru) selama menunggu — buang jawaban basi
     hideThinking();
     chatHistory.push({ role: 'assistant', content: answer }); trimChatHistory();
     lastAiAnswer = answer;
-    await addChatMsg('ai', answer);
+    await typeAiAnswer(answer);
+    logOutput('AI: jawaban diterima (' + answer.length + ' karakter, model ' + modelName(settings.model) + ')');
+    saveCurrentChat();
     $('btn-ai-apply').disabled = false; $('btn-ai-copy').disabled = false;
   } catch (e) {
     if (gen !== aiGen) return;
     hideThinking();
     await addChatMsg('ai', 'Gagal: ' + e, true);
+    logOutput('AI: gagal — ' + e);
   } finally {
     if (gen === aiGen) { aiBusy = false; $('btn-ai-send').disabled = false; }
   }
 }
 
-// ---------- Terminal v1.1 — xterm.js + PTY persisten ----------
-// xterm.js di-load LAZY dari CDN (bukan saat startup, hemat RAM) saat
-// panel terminal pertama kali dibuka. Shell PowerShell hidup terus di
-// Rust (portable-pty/ConPTY); output masuk lewat event `term-output`.
+// ---------- Conversations v2.6 (riwayat chat AI, localStorage) ----------
+// Daftar chat lama dengan search; per chat: Rename, Pin, Archive, Copy,
+// Fork, Delete (lewat menu ⋯). Maks 20 percakapan, 40 pesan per chat.
+function loadChats() {
+  try { const v = JSON.parse(localStorage.getItem(CHATS_KEY) || '[]'); chats = Array.isArray(v) ? v : []; }
+  catch (e) { chats = []; }
+}
+function persistChats() {
+  try {
+    while (chats.length > 20) chats.pop();
+    localStorage.setItem(CHATS_KEY, JSON.stringify(chats));
+  } catch (e) { /* storage penuh — abaikan */ }
+}
+function chatTitleFrom(q) { const t = (q || '').trim().replace(/\s+/g, ' '); return t.length > 40 ? t.slice(0, 40) + '…' : (t || 'Chat baru'); }
+function saveCurrentChat() {
+  if (!chatHistory.length) return;
+  const firstUser = chatHistory.find((m) => m.role === 'user');
+  if (activeChatId) {
+    const c = chats.find((x) => x.id === activeChatId);
+    if (c) { c.messages = chatHistory.slice(-40); c.updatedAt = Date.now(); persistChats(); return; }
+  }
+  const c = { id: 'chat-' + Date.now(), title: chatTitleFrom(firstUser ? firstUser.content : ''), pinned: false, archived: false, createdAt: Date.now(), updatedAt: Date.now(), messages: chatHistory.slice(-40) };
+  chats.unshift(c); activeChatId = c.id; persistChats();
+}
+function newChat() {
+  saveCurrentChat();
+  aiGen++; aiBusy = false; hideThinking();
+  chatHistory.length = 0; lastAiAnswer = ''; activeChatId = null;
+  aiAttachments = []; renderAttachments();
+  $('chat-log').innerHTML = '';
+  $('btn-ai-apply').disabled = true; $('btn-ai-copy').disabled = true; $('btn-ai-send').disabled = false;
+  updateAiGreeting();
+  $('ai-input').focus();
+}
+async function loadChatById(id) {
+  const c = chats.find((x) => x.id === id); if (!c) return;
+  saveCurrentChat();
+  activeChatId = c.id;
+  chatHistory.length = 0; c.messages.forEach((m) => chatHistory.push({ role: m.role, content: m.content }));
+  $('chat-log').innerHTML = ''; lastAiAnswer = '';
+  for (const m of c.messages) {
+    await addChatMsg(m.role, m.content, false);
+    if (m.role === 'assistant') lastAiAnswer = m.content;
+  }
+  $('btn-ai-apply').disabled = !lastAiAnswer; $('btn-ai-copy').disabled = !lastAiAnswer;
+  updateAiGreeting();
+  toggleChatHistory(false);
+  $('ai-input').focus();
+}
+function toggleChatHistory(show) {
+  const h = $('ai-history'); if (!h) return;
+  const want = typeof show === 'boolean' ? show : h.classList.contains('hidden');
+  h.classList.toggle('hidden', !want);
+  if (want) renderChatList(($('ai-history-search').value || ''));
+}
+function renderChatList(q) {
+  const box = $('ai-history-list'); if (!box) return;
+  box.innerHTML = '';
+  const query = (q || '').toLowerCase();
+  const list = chats.filter((c) => !query || c.title.toLowerCase().includes(query));
+  const sorted = [...list].sort((a, b) => ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)) || (b.updatedAt - a.updatedAt));
+  if (!sorted.length) { box.innerHTML = '<div class="hint" style="padding:8px">Belum ada percakapan tersimpan.</div>'; return; }
+  sorted.forEach((c) => {
+    const el = document.createElement('div');
+    el.className = 'chat-history-item' + (c.id === activeChatId ? ' active' : '');
+    el.innerHTML = (c.pinned ? '<span class="pin-tag">PIN</span>' : '') + (c.archived ? '<span class="pin-tag">ARCHIVED</span>' : '')
+      + '<span class="t">' + escapeHtml(c.title) + '</span>'
+      + '<span class="meta">' + new Date(c.updatedAt).toLocaleDateString() + '</span>'
+      + '<button class="chat-item-menu" title="Rename / Pin / Archive / Copy / Fork / Delete">⋯</button>';
+    el.onclick = (e) => { if (e.target.classList.contains('chat-item-menu')) return; loadChatById(c.id); };
+    el.querySelector('.chat-item-menu').onclick = (e) => {
+      e.stopPropagation();
+      const r = e.target.getBoundingClientRect();
+      showPopup([
+        ['Rename', null, () => { const n = prompt('Nama baru untuk chat ini:', c.title); if (n && n.trim()) { c.title = n.trim(); persistChats(); renderChatList($('ai-history-search').value || ''); } }],
+        [c.pinned ? 'Unpin' : 'Pin', null, () => { c.pinned = !c.pinned; persistChats(); renderChatList($('ai-history-search').value || ''); }],
+        [c.archived ? 'Unarchive' : 'Archive', null, () => { c.archived = !c.archived; persistChats(); renderChatList($('ai-history-search').value || ''); }],
+        ['Copy (salin isi chat)', null, () => { navigator.clipboard.writeText(c.messages.map((m) => (m.role === 'user' ? 'YOGA: ' : 'AI: ') + m.content).join('\n\n')); }],
+        ['Fork (duplikat chat ini)', null, () => { const d = JSON.parse(JSON.stringify(c)); d.id = 'chat-' + Date.now(); d.title = c.title + ' (copy)'; d.pinned = false; chats.unshift(d); persistChats(); renderChatList($('ai-history-search').value || ''); }],
+        ['—'],
+        ['Delete', null, () => {
+          if (!confirm('Hapus percakapan "' + c.title + '"?')) return;
+          chats = chats.filter((x) => x.id !== c.id);
+          if (activeChatId === c.id) { activeChatId = null; chatHistory.length = 0; lastAiAnswer = ''; $('chat-log').innerHTML = ''; updateAiGreeting(); }
+          persistChats(); renderChatList($('ai-history-search').value || '');
+        }],
+      ], r.left, r.bottom + 4);
+    };
+    box.appendChild(el);
+  });
+}
+
+// ---------- Lampiran chat v2.6 (drag & drop / @) ----------
+// Chip lampiran di atas input; ikut terkirim sebagai konteks ke AI.
+function renderAttachments() {
+  const box = $('ai-attachments'); if (!box) return;
+  box.innerHTML = '';
+  aiAttachments.forEach((a, i) => {
+    const chip = document.createElement('span');
+    chip.className = 'attach-chip';
+    chip.innerHTML = fileIconSvg(a.name) + '<span>' + escapeHtml(a.name) + '</span><button title="Hapus lampiran">×</button>';
+    chip.querySelector('button').onclick = () => { aiAttachments.splice(i, 1); renderAttachments(); };
+    box.appendChild(chip);
+  });
+}
+function addAttachment(a) {
+  if (aiAttachments.length >= 5) { alert('Maks 5 lampiran per pesan.'); return; }
+  if (a.path && aiAttachments.some((x) => x.path === a.path)) return;
+  aiAttachments.push(a); renderAttachments();
+}
+async function attachFileByPath(path) {
+  try {
+    const content = await invoke('read_text_file', { path });
+    if (content.length > 100000) { alert('File terlalu besar untuk dilampirkan (>100 KB).'); return; }
+    addAttachment({ name: fileName(path), path, content });
+  } catch (e) { alert('Tidak bisa lampirkan file:\n' + e); }
+}
+function wireAiDrop() {
+  const panel = $('panel-ai'); if (!panel) return;
+  panel.addEventListener('dragover', (e) => { e.preventDefault(); panel.classList.add('drop-over'); });
+  panel.addEventListener('dragleave', () => panel.classList.remove('drop-over'));
+  panel.addEventListener('drop', async (e) => {
+    e.preventDefault(); panel.classList.remove('drop-over');
+    const lcPath = e.dataTransfer.getData('text/luminacode-path');
+    if (lcPath) { attachFileByPath(lcPath); return; }
+    const files = [...(e.dataTransfer.files || [])];
+    for (const f of files.slice(0, 5)) {
+      if (f.size > 100000) { alert('File ' + f.name + ' terlalu besar untuk dilampirkan (>100 KB).'); continue; }
+      const text = await f.text().catch(() => null);
+      addAttachment({ name: f.name, content: text != null ? text : ('[file biner: ' + f.name + ', ' + f.size + ' byte]') });
+    }
+  });
+}
+
+// ---------- @ mention + / perintah v2.6 ----------
+const AI_SLASH_COMMANDS = [
+  { cmd: '/clear', desc: 'Chat baru (hapus riwayat aktif)' },
+  { cmd: '/model', desc: 'Ganti model AI' },
+  { cmd: '/file', desc: 'Lampirkan file aktif' },
+  { cmd: '/explain', desc: 'Jelaskan file aktif' },
+  { cmd: '/fix', desc: 'Perbaiki error di file aktif' },
+  { cmd: '/test', desc: 'Buatkan unit test untuk file aktif' },
+];
+async function ensureWorkspaceScan() {
+  if (!rootFolder) return;
+  if (workspaceFiles.length && Date.now() - workspaceScanAt < 30000) return;
+  const out = [];
+  async function walk(dir, depth) {
+    if (out.length >= 300 || depth > 4) return;
+    let entries = [];
+    try { entries = await invoke('list_dir', { path: dir }); } catch (e) { return; }
+    for (const en of entries) {
+      if (en.is_dir) await walk(en.path, depth + 1);
+      else out.push({ path: en.path, name: en.name });
+      if (out.length >= 300) return;
+    }
+  }
+  await walk(rootFolder, 0);
+  workspaceFiles = out; workspaceScanAt = Date.now();
+}
+async function updateMentionPopup() {
+  const pop = $('ai-mention-popup'); const input = $('ai-input'); if (!pop || !input) return;
+  const val = input.value; const cursor = input.selectionStart || 0;
+  const before = val.slice(0, cursor);
+  const mAt = before.match(/@([\w./\\-]*)$/);
+  const mSlash = before.match(/(^|\n)\/(\w*)$/);
+  if (mAt) {
+    const q = mAt[1].toLowerCase();
+    await ensureWorkspaceScan();
+    const files = [...tabs.filter((t) => t.path).map((t) => ({ path: t.path, name: t.name }))];
+    workspaceFiles.forEach((f) => { if (!files.some((x) => x.path === f.path)) files.push(f); });
+    const hits = files.filter((f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)).slice(0, 8);
+    if (!hits.length) { pop.classList.add('hidden'); return; }
+    pop.innerHTML = '';
+    hits.forEach((f) => {
+      const el = document.createElement('div');
+      el.className = 'mention-item';
+      el.innerHTML = fileIconSvg(f.name) + escapeHtml(f.name) + '<span class="mid">' + escapeHtml(f.path) + '</span>';
+      el.onclick = () => {
+        input.value = before.slice(0, before.length - mAt[0].length) + '@' + f.name + ' ' + val.slice(cursor);
+        pop.classList.add('hidden');
+        attachFileByPath(f.path);
+        input.focus();
+      };
+      pop.appendChild(el);
+    });
+    pop.classList.remove('hidden');
+    return;
+  }
+  if (mSlash) {
+    const q = mSlash[2].toLowerCase();
+    const hits = AI_SLASH_COMMANDS.filter((c) => c.cmd.slice(1).startsWith(q));
+    if (!hits.length) { pop.classList.add('hidden'); return; }
+    pop.innerHTML = '';
+    hits.forEach((c) => {
+      const el = document.createElement('div');
+      el.className = 'mention-item';
+      el.innerHTML = '<b>' + escapeHtml(c.cmd) + '</b><span class="mid">' + escapeHtml(c.desc) + '</span>';
+      el.onclick = () => {
+        input.value = before.slice(0, before.length - mSlash[0].length) + c.cmd + ' ' + val.slice(cursor);
+        pop.classList.add('hidden'); input.focus();
+      };
+      pop.appendChild(el);
+    });
+    pop.classList.remove('hidden');
+    return;
+  }
+  pop.classList.add('hidden');
+}
+
+// ---------- Apply AI dengan preview diff v2.6 ----------
+// Tombol Apply membuka modal diff (Monaco diff editor): merah = sebelum,
+// hijau = sesudah. Accept menerapkan ke editor, Reject membatalkan.
+// Fallback kalau diff editor gagal: daftar baris dari computeLineDiff.
+function openAiDiffModal() {
+  const tb = activeTab();
+  if (!lastAiAnswer) return;
+  if (!tb || tb.preview || !editor) { alert('Buka file dulu untuk Apply AI.'); return; }
+  takeSnapshot(tb, 'Apply AI');
+  const blocks = [...lastAiAnswer.matchAll(/```(?:(\w+)\n)?([\s\S]*?)```/g)].map((m, i) => ({ label: 'Blok ' + (i + 1) + (m[1] ? ' (' + m[1] + ')' : ''), code: m[2] }));
+  if (!blocks.length) blocks.push({ label: 'Seluruh jawaban', code: lastAiAnswer });
+  const sel = $('ai-diff-block');
+  sel.innerHTML = '';
+  blocks.forEach((b, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = b.label; sel.appendChild(o); });
+  $('ai-diff-filename').textContent = tb.name;
+  aiDiffState = { tab: tb, blocks, original: '', modified: '' };
+  const renderDiff = () => {
+    const code = blocks[parseInt(sel.value, 10) || 0].code;
+    const original = editor.getModel().getValue();
+    const pos = editor.getPosition();
+    const offset = editor.getModel().getOffsetAt(pos);
+    const modified = original.slice(0, offset) + code + original.slice(offset);
+    aiDiffState.modified = modified; aiDiffState.original = original;
+    const box = $('ai-diff-editor');
+    if (window.monaco && monacoReady) {
+      try {
+        if (!diffEditor) {
+          box.innerHTML = '';
+          diffEditor = monaco.editor.createDiffEditor(box, { theme: themeDef(settings.theme).monaco, automaticLayout: true, renderSideBySide: true, readOnly: true });
+        }
+        if (aiDiffState.origModel) { try { aiDiffState.origModel.dispose(); } catch (e) {} }
+        if (aiDiffState.modModel) { try { aiDiffState.modModel.dispose(); } catch (e) {} }
+        const origModel = monaco.editor.createModel(original, tb.language);
+        const modModel = monaco.editor.createModel(modified, tb.language);
+        aiDiffState.origModel = origModel; aiDiffState.modModel = modModel;
+        diffEditor.setModel({ original: origModel, modified: modModel });
+        return;
+      } catch (e) { /* jatuh ke fallback teks */ }
+    }
+    const rows = computeLineDiff(original, modified).slice(0, 2000);
+    box.innerHTML = '<div id="diff-body">' + rows.map((r) => '<div class="diff-line ' + (r.type === '+' ? 'add' : r.type === '-' ? 'del' : 'ctx') + '">' + escapeHtml(r.type + ' ' + r.text) + '</div>').join('') + '</div>';
+  };
+  sel.onchange = renderDiff;
+  $('ai-diff-modal').classList.remove('hidden');
+  renderDiff();
+}
+function closeAiDiffModal() {
+  $('ai-diff-modal').classList.add('hidden');
+  if (aiDiffState) {
+    if (aiDiffState.origModel) { try { aiDiffState.origModel.dispose(); } catch (e) {} }
+    if (aiDiffState.modModel) { try { aiDiffState.modModel.dispose(); } catch (e) {} }
+  }
+  aiDiffState = null;
+}
+function acceptAiDiff() {
+  if (!aiDiffState || !editor) return;
+  const tb = aiDiffState.tab;
+  editor.getModel().setValue(aiDiffState.modified);
+  closeAiDiffModal();
+  editor.focus();
+  logOutput('AI Apply: diterima untuk ' + tb.name);
+}
+
+// ---------- Terminal v2.6 — xterm.js + PTY multi-sesi ----------
+// PERBAIKAN BUG #3 (panel kosong + tombol New/Kill/Restart/Clear tak bisa):
+//  - Dulu term_kill() dipanggil TANPA await lalu term_start() langsung jalan
+//    (race), dan kalau load/start gagal panel tetap KOSONG tanpa pesan.
+//    Sekarang: kill di-await sebelum start; semua kegagalan tampil di
+//    #term-status (teks nyata, bukan panel kosong) + dicatat di Output.
+//  - xterm di-open HANYA setelah panel terlihat (layout sudah jalan);
+//    sizing di-retry kalau clientWidth masih 0.
+//  - Multi-sesi (Rust mengembalikan id): daftar terminal di sisi kanan,
+//    split (2 terminal berdampingan), rename, warna, profil shell
+//    (PowerShell / cmd / Git Bash), default profile tersimpan.
 function loadXterm() {
   if (window.Terminal) return Promise.resolve();
   if (xtermLoading) return xtermLoading;
-  // v2.5: xterm.js + CSS di-bundle LOKAL (src/vendor/) — tidak tergantung
-  // internet. CDN jsDelivr dipakai hanya sebagai fallback.
   xtermLoading = (async () => {
     const css = document.createElement('link');
     css.rel = 'stylesheet';
@@ -1599,49 +2569,105 @@ function loadXterm() {
       css.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css';
       await loadScriptOnce('https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js');
     }
+    if (!window.Terminal) throw new Error('xterm.js gagal dimuat (window.Terminal tidak ada).');
   })();
+  // Kalau gagal, izinkan retry berikutnya (jangan kunci promise gagal selamanya).
+  xtermLoading.catch(() => { xtermLoading = null; });
   return xtermLoading;
 }
 function termListen() {
   if (termUnlisten) return;
   if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
-    window.__TAURI__.event.listen('term-output', (e) => { if (xterm) xterm.write(e.payload); });
-    window.__TAURI__.event.listen('term-exited', () => {
-      termExited = true; termStarted = false;
-      if (xterm) xterm.write('\r\n[terminal keluar — klik Restart untuk membuka PowerShell baru]\r\n');
+    window.__TAURI__.event.listen('term-output', (e) => {
+      const p = e.payload;
+      const id = (p && typeof p === 'object') ? p.id : activeTermId;
+      const text = (p && typeof p === 'object') ? p.text : String(p || '');
+      const t = terminals.find((x) => x.id === id) || activeTerminal();
+      if (t && t.xterm) t.xterm.write(text);
+    });
+    window.__TAURI__.event.listen('term-exited', (e) => {
+      const id = (typeof e.payload === 'number') ? e.payload : (e.payload && e.payload.id);
+      const t = terminals.find((x) => x.id === id);
+      if (t) {
+        t.alive = false;
+        if (t.xterm) t.xterm.write('\r\n[terminal keluar — klik Restart untuk membuka shell baru]\r\n');
+        logOutput('Terminal #' + t.id + ' (' + t.shell + ') keluar.');
+        renderTermList(); updateTermStatus();
+      }
     }).then((fn) => { termUnlisten = fn; }).catch(() => {});
   }
 }
-async function ensureTerminal() {
-  if (termStarted && xterm) return;
-  try { await loadXterm(); } catch (e) { logOutput('Terminal: ' + e.message); return; }
-  if (!xterm) {
-    xterm = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: themeDef(settings.theme).termBg, foreground: themeDef(settings.theme).termFg } });
-    xterm.open($('term-xterm'));
-    xterm.onData((d) => { if (termStarted) invoke('term_write', { data: d }).catch(() => {}); });
-    xterm.onResize((s) => { if (termStarted) invoke('term_resize', { cols: s.cols, rows: s.rows }).catch(() => {}); });
-    new ResizeObserver(() => sizeTerm()).observe($('term-xterm'));
-    termListen();
-  }
-  try {
-    await invoke('term_start', { cwd: rootFolder || null, shell: termShell });
-    termStarted = true; termExited = false;
-    const sel = $('term-shell'); if (sel) sel.value = termShell;
-    sizeTerm();
-  } catch (e) { xterm.write('\r\nGagal mulai terminal: ' + e + '\r\n'); }
+function activeTerminal() { return terminals.find((x) => x.id === activeTermId) || null; }
+function splitTerminal() { return terminals.find((x) => x.id === splitTermId) || null; }
+function shellLabel(shell) { return shell === 'cmd' ? 'cmd' : shell === 'gitbash' ? 'Git Bash' : 'PowerShell'; }
+function updateTermStatus(msg) {
+  const st = $('term-status'); if (!st) return;
+  const alive = terminals.some((x) => x.alive);
+  if (msg) { st.textContent = msg; st.classList.remove('hidden'); return; }
+  if (!alive) { st.textContent = 'Tidak ada terminal aktif — klik + New untuk membuka ' + shellLabel(termShell) + '.'; st.classList.remove('hidden'); }
+  else st.classList.add('hidden');
 }
-function sizeTerm() {
-  if (!xterm) return;
-  const el = $('term-xterm'); if (!el || !el.clientWidth) return;
+function sizeTermFor(t) {
+  if (!t || !t.xterm) return;
+  const el = t.wrap; if (!el || !el.clientWidth) {
+    // Layout belum jalan (panel baru dibuka) — retry sebentar lagi.
+    setTimeout(() => sizeTermFor(t), 120);
+    return;
+  }
   const cols = Math.max(20, Math.floor(el.clientWidth / 8));
   const rows = Math.max(5, Math.floor(el.clientHeight / 17));
-  try { xterm.resize(cols, rows); } catch (e) {}
-  if (termStarted) invoke('term_resize', { cols, rows }).catch(() => {});
+  try { t.xterm.resize(cols, rows); } catch (e) {}
+  if (t.alive) invoke('term_resize', { id: t.id, cols, rows }).catch(() => {});
 }
-async function termWrite(data) { if (termStarted) { try { await invoke('term_write', { data }); } catch (e) {} } }
+function sizeTerm() { const t = activeTerminal(); if (t) sizeTermFor(t); const s = splitTerminal(); if (s) sizeTermFor(s); }
+// Hanya satu instance xterm yang terlihat di #term-xterm (sisanya display:none).
+function showPrimaryTerminal(t) {
+  terminals.forEach((x) => {
+    if (x.xterm && x.xterm.element && x.wrap === $('term-xterm')) x.xterm.element.style.display = (x === t ? '' : 'none');
+  });
+}
+async function createTerminal(shell, opts) {
+  opts = opts || {};
+  try { await loadXterm(); } catch (e) { updateTermStatus('Gagal muat terminal: ' + e.message); logOutput('Terminal: ' + e.message); return null; }
+  const useShell = shell || termShell;
+  let id;
+  try { id = await invoke('term_start', { cwd: rootFolder || null, shell: useShell }); }
+  catch (e) { updateTermStatus('Gagal mulai terminal (' + shellLabel(useShell) + '): ' + e); logOutput('Terminal: gagal mulai ' + shellLabel(useShell) + ' — ' + e); return null; }
+  const isSplit = !!opts.split;
+  const wrap = isSplit ? $('term-xterm-2') : $('term-xterm');
+  const t = { id, name: shellLabel(useShell) + ' ' + (terminals.length + 1), shell: useShell, color: '', xterm: null, wrap, alive: true };
+  const xt = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: themeDef(settings.theme).termBg, foreground: themeDef(settings.theme).termFg } });
+  try { xt.open(wrap); } catch (e) { updateTermStatus('Gagal buka terminal: ' + e.message); try { await invoke('term_kill', { id }); } catch (e2) {} return null; }
+  xt.onData((d) => { if (t.alive) invoke('term_write', { id: t.id, data: d }).catch(() => {}); });
+  xt.onResize((s) => { if (t.alive) invoke('term_resize', { id: t.id, cols: s.cols, rows: s.rows }).catch(() => {}); });
+  new ResizeObserver(() => sizeTermFor(t)).observe(wrap);
+  t.xterm = xt;
+  terminals.push(t);
+  if (isSplit) { splitTermId = id; $('term-split-wrap').classList.remove('hidden'); }
+  else { activeTermId = id; xterm = xt; showPrimaryTerminal(t); }
+  termListen();
+  renderTermList(); updateTermStatus();
+  requestAnimationFrame(() => sizeTermFor(t));
+  setTimeout(() => sizeTermFor(t), 300);
+  logOutput('Terminal #' + id + ' dimulai (' + shellLabel(useShell) + ').');
+  return t;
+}
+async function ensureTerminal() {
+  const t = activeTerminal();
+  if (t && t.alive && t.xterm) return t;
+  if (t && !t.alive) { await killTerminal(t.id, true); }
+  return createTerminal(termShell);
+}
+async function termWriteActive(data) {
+  let t = activeTerminal();
+  if (!t || !t.alive) t = await ensureTerminal();
+  if (!t) return;
+  try { await invoke('term_write', { id: t.id, data }); } catch (e) {}
+}
+function termWrite(data) { return termWriteActive(data); }
 function showBottomTab(name) {
   document.querySelectorAll('.ptab[data-ptab]').forEach((b) => b.classList.toggle('active', b.dataset.ptab === name));
-  ['problems', 'output', 'terminal', 'ports'].forEach((n) => { const el = $('tab-' + n); if (el) el.classList.toggle('hidden', n !== name); });
+  ['problems', 'output', 'debug', 'terminal', 'ports'].forEach((n) => { const el = $('tab-' + n); if (el) el.classList.toggle('hidden', n !== name); });
   if (name === 'terminal') { setTimeout(sizeTerm, 30); }
 }
 function toggleTerminal() {
@@ -1650,36 +2676,107 @@ function toggleTerminal() {
   panel.classList.toggle('hidden', !willShow);
   if (willShow) { showBottomTab('terminal'); ensureTerminal(); if (xterm) xterm.focus(); }
 }
-function restartTerminal() {
-  if (xterm) xterm.clear();
-  termStarted = false;
-  invoke('term_kill').catch(() => {});
-  ensureTerminal();
+async function restartTerminal() {
+  const t = activeTerminal();
+  if (t) { await killTerminal(t.id, true); }
+  const nt = await createTerminal(t ? t.shell : termShell);
+  if (nt && nt.xterm) nt.xterm.focus();
 }
-// v2.5: New Terminal = matikan sesi lama, buka sesi baru (shell aktif).
-// Kill Terminal = matikan sesi; xterm tetap tampil dengan pesan.
-function newTerminal() {
+async function newTerminal(shell) {
+  // v2.6: + New = buat terminal BARU (multi-sesi), terminal lama tetap ada di daftar.
   const panel = $('bottom-panel');
   if (panel.classList.contains('hidden')) { panel.classList.remove('hidden'); showBottomTab('terminal'); }
-  if (xterm) xterm.clear();
-  termStarted = false;
-  invoke('term_kill').catch(() => {});
-  ensureTerminal();
-  if (xterm) xterm.focus();
+  if (terminals.filter((x) => x.alive).length >= 4) { alert('Maks 4 terminal aktif — matikan satu dulu (Kill).'); return null; }
+  const t = await createTerminal(shell || termShell);
+  if (t && t.xterm) t.xterm.focus();
+  return t;
 }
-function killTerminal() {
-  termStarted = false;
-  invoke('term_kill').catch(() => {});
-  if (xterm) xterm.write('\r\n[terminal dimatikan — klik + New untuk membuka terminal baru]\r\n');
+async function killTerminal(id, silent) {
+  const tid = (id == null) ? activeTermId : id;
+  const t = terminals.find((x) => x.id === tid);
+  if (!t) return;
+  try { await invoke('term_kill', { id: tid }); } catch (e) {}
+  t.alive = false;
+  if (t.xterm) { try { t.xterm.write('\r\n[terminal dimatikan]\r\n'); } catch (e) {} }
+  logOutput('Terminal #' + tid + ' dimatikan.');
+  // Hapus dari daftar (ala VS Code: Kill menghapus terminal).
+  terminals = terminals.filter((x) => x.id !== tid);
+  if (splitTermId === tid) { splitTermId = null; $('term-split-wrap').classList.add('hidden'); }
+  if (activeTermId === tid) {
+    const next = terminals.find((x) => x.alive);
+    if (next) { activeTermId = next.id; xterm = next.xterm; showPrimaryTerminal(next); }
+    else { activeTermId = null; xterm = null; }
+  }
+  if (t.xterm) { try { t.xterm.dispose(); } catch (e) {} }
+  renderTermList(); updateTermStatus();
+}
+function clearTerminal() { const t = activeTerminal(); if (t && t.xterm) t.xterm.clear(); }
+async function splitTerminalAction() {
+  const a = activeTerminal();
+  if (!a || !a.alive) { await ensureTerminal(); return; }
+  if (splitTermId != null) { const s = splitTerminal(); if (s && s.xterm) s.xterm.focus(); return; }
+  if (terminals.filter((x) => x.alive).length >= 4) { alert('Maks 4 terminal aktif — matikan satu dulu (Kill).'); return; }
+  const st = await createTerminal(a.shell, { split: true });
+  if (st && st.xterm) st.xterm.focus();
+}
+function renameTerminal(id) {
+  const t = terminals.find((x) => x.id === id); if (!t) return;
+  const n = prompt('Nama baru untuk terminal ini:', t.name);
+  if (n && n.trim()) { t.name = n.trim(); renderTermList(); }
+}
+function setTermColor(id, color) {
+  const t = terminals.find((x) => x.id === id); if (!t) return;
+  t.color = color;
+  if (t.xterm) { try { t.xterm.options.theme = { background: themeDef(settings.theme).termBg, foreground: color || themeDef(settings.theme).termFg, cursor: color || undefined }; } catch (e) {} }
+  renderTermList();
+}
+function renderTermList() {
+  const box = $('term-list-items'); if (!box) return;
+  box.innerHTML = '';
+  if (!terminals.length) { box.innerHTML = '<div class="hint" style="padding:8px">Belum ada terminal.<br>Klik + New.</div>'; return; }
+  terminals.forEach((t) => {
+    const el = document.createElement('div');
+    el.className = 'term-list-item' + (t.id === activeTermId ? ' active' : '') + (t.id === splitTermId ? ' split' : '');
+    el.innerHTML = '<span class="term-dot" style="' + (t.color ? 'background:' + t.color : '') + '"></span><span class="term-name">' + escapeHtml(t.name) + '</span><span class="term-shell-tag">' + escapeHtml(shellLabel(t.shell)) + '</span><button class="term-x" title="Kill terminal ini">×</button>';
+    if (t.color) el.querySelector('.term-name').style.color = t.color;
+    el.onclick = (e) => {
+      if (e.target.classList.contains('term-x')) return;
+      activeTermId = t.id; xterm = t.xterm; showPrimaryTerminal(t); renderTermList(); sizeTerm(); if (t.xterm) t.xterm.focus();
+    };
+    el.querySelector('.term-x').onclick = (e) => { e.stopPropagation(); killTerminal(t.id); };
+    el.oncontextmenu = (e) => { e.preventDefault(); terminalContextMenu(t, e.clientX, e.clientY); };
+    box.appendChild(el);
+  });
+}
+function terminalContextMenu(t, x, y) {
+  showPopup([
+    ['Split Terminal', 'Ctrl+Shift+5', () => splitTerminalAction()],
+    ['Rename', null, () => renameTerminal(t.id)],
+    ['Change Color: Biru', null, () => setTermColor(t.id, '#4daafc')],
+    ['Change Color: Hijau', null, () => setTermColor(t.id, '#73c991')],
+    ['Change Color: Kuning', null, () => setTermColor(t.id, '#e5c07b')],
+    ['Change Color: Reset', null, () => setTermColor(t.id, '')],
+    ['—'],
+    ['Kill Terminal', null, () => killTerminal(t.id)],
+  ], x, y);
 }
 function setTermShell(shell) {
-  termShell = shell === 'cmd' ? 'cmd' : 'powershell';
+  termShell = ['powershell', 'cmd', 'gitbash'].includes(shell) ? shell : 'powershell';
   localStorage.setItem('luminacode.termShell', termShell);
   const sel = $('term-shell'); if (sel) sel.value = termShell;
-  if (termStarted || xterm) restartTerminal();
+  // Shell default baru berlaku untuk terminal BARU; terminal aktif di-restart
+  // supaya profil langsung terasa (perilaku v2.5).
+  if (activeTerminal()) restartTerminal();
 }
 function logOutput(text) {
   const box = $('output-log'); if (!box) return;
+  box.textContent += text + (String(text).endsWith('\n') ? '' : '\n');
+  if (box.textContent.length > 200000) box.textContent = box.textContent.slice(-150000);
+  box.scrollTop = box.scrollHeight;
+}
+// v2.6: Debug Console — log nyata dari Run (bukan teks statis).
+function logDebug(text) {
+  const box = $('debug-log'); if (!box) return;
   box.textContent += text + (String(text).endsWith('\n') ? '' : '\n');
   if (box.textContent.length > 200000) box.textContent = box.textContent.slice(-150000);
   box.scrollTop = box.scrollHeight;
@@ -1718,6 +2815,7 @@ async function gitFileAction(cmd, file, label) {
   try {
     await invoke(cmd, { root: rootFolder, file });
     $('scm-status').textContent = label + ' berhasil: ' + file;
+    logOutput('Git ' + label + ': ' + file);
     await refreshGitInfo();
   } catch (e) {
     $('scm-status').textContent = label + ' gagal: ' + e;
@@ -1844,11 +2942,20 @@ function runActiveFile() {
   else if (tb.language === 'shell') cmd = 'bash ' + p;
   if (!cmd) { $('run-status').textContent = 'Bahasa ' + tb.language + ' belum didukung tombol Run.'; return; }
   $('run-status').textContent = 'Menjalankan: ' + cmd;
+  logDebug('▶ Run ' + tb.name + ': ' + cmd);
+  logOutput('Run: ' + cmd);
   toggleTerminal();
   setTimeout(() => termWrite(cmd + '\r'), 300);
 }
+// ---------- Extensions v2.6 — Open VSX ----------
+// Browse/search Open VSX (REST API publik, CORS *). JUJUR soal batas:
+// LuminaCode TIDAK punya extension host VS Code — yang BISA di-install
+// hanya theme pack dan snippet pack (di-extract dari VSIX di Rust).
+// Extension lain tampil browse-only dengan penjelasan.
+let ovsxResults = [];
 function renderExtensions() {
-  const box = $('ext-list'); if (!box || box.children.length) return;
+  const box = $('ext-list'); if (!box) return;
+  if (box.children.length) return; // built-in sudah di-render / hasil search masih tampil
   const exts = [
     ['Word Count', 'Hitung kata/baris/karakter di status bar.'],
     ['Markdown Preview', 'Preview .md di panel kanan editor.'],
@@ -1863,19 +2970,109 @@ function renderExtensions() {
     el.innerHTML = '<div class="n">' + escapeHtml(n) + '</div><div class="d">' + escapeHtml(d) + '</div>';
     box.appendChild(el);
   });
+  const note = document.createElement('div');
+  note.className = 'hint';
+  note.style.padding = '8px';
+  note.textContent = 'Ketik di kolom Search untuk browse Open VSX (butuh internet).';
+  box.appendChild(note);
+}
+async function searchOvsx(query) {
+  const box = $('ext-list'); const detail = $('ext-detail');
+  if (detail) detail.classList.add('hidden');
+  if (!query.trim()) { box.innerHTML = ''; renderExtensions(); return; }
+  box.innerHTML = '<div class="hint" style="padding:8px">Mencari di Open VSX…</div>';
+  try {
+    const res = await fetch('https://open-vsx.org/api/-/search?query=' + encodeURIComponent(query) + '&size=20');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    ovsxResults = (data.extensions || []).map((e) => ({
+      namespace: e.namespace, name: e.name, displayName: e.displayName || e.name,
+      description: e.description || '', version: e.version, downloadCount: e.downloadCount || 0,
+      averageRating: e.averageRating, downloadUrl: e.files && e.files.download,
+    }));
+    box.innerHTML = '';
+    if (!ovsxResults.length) { box.innerHTML = '<div class="hint" style="padding:8px">Tidak ada hasil untuk "' + escapeHtml(query) + '".</div>'; return; }
+    ovsxResults.forEach((e) => {
+      const el = document.createElement('div');
+      el.className = 'ext-item';
+      el.innerHTML = '<div class="n">' + escapeHtml(e.displayName) + ' <span class="mid">' + escapeHtml(e.namespace + '.' + e.name) + '</span></div><div class="d">' + escapeHtml(e.description) + '</div><div class="d">v' + escapeHtml(e.version) + ' · ' + Number(e.downloadCount).toLocaleString() + ' download' + (e.averageRating ? ' · rating ' + e.averageRating : '') + '</div>';
+      el.onclick = () => showOvsxDetail(e);
+      box.appendChild(el);
+    });
+  } catch (e) {
+    box.innerHTML = '<div class="hint" style="padding:8px">Gagal cari Open VSX: ' + escapeHtml(String(e)) + ' (butuh internet).</div>';
+  }
+}
+async function showOvsxDetail(e) {
+  const detail = $('ext-detail'); if (!detail) return;
+  detail.classList.remove('hidden');
+  detail.innerHTML = '<div class="n" style="font-weight:700">' + escapeHtml(e.displayName) + '</div><div class="d">' + escapeHtml(e.description || '') + '</div><div class="hint">Memuat detail…</div>';
+  let info = null;
+  try {
+    const res = await fetch('https://open-vsx.org/api/' + encodeURIComponent(e.namespace) + '/' + encodeURIComponent(e.name));
+    if (res.ok) info = await res.json();
+  } catch (err) { /* detail tetap tampil dari hasil search */ }
+  const cats = (info && info.categories) ? info.categories.join(', ') : '';
+  const license = (info && info.license) || '';
+  detail.innerHTML = '<div class="n" style="font-weight:700">' + escapeHtml(e.displayName) + '</div>'
+    + '<div class="d">' + escapeHtml(e.description || '') + '</div>'
+    + '<div class="d">v' + escapeHtml(e.version) + ' · ' + Number(e.downloadCount).toLocaleString() + ' download' + (cats ? ' · ' + escapeHtml(cats) : '') + (license ? ' · ' + escapeHtml(license) : '') + '</div>'
+    + '<div class="hint" style="margin:6px 0">LuminaCode tidak punya extension host VS Code — extension ini hanya bisa di-install kalau berupa <b>theme pack</b> atau <b>snippet pack</b>. Selain itu, browse-only.</div>'
+    + '<div class="row"><button id="btn-ovsx-install" class="btn-primary">Install (coba: theme/snippet)</button><button id="btn-ovsx-close">Tutup</button></div>'
+    + '<div id="ovsx-install-status" class="hint"></div>';
+  $('btn-ovsx-close').onclick = () => detail.classList.add('hidden');
+  $('btn-ovsx-install').onclick = () => installOvsx(e);
+}
+async function installOvsx(e) {
+  const st = $('ovsx-install-status'); if (st) st.textContent = 'Download VSIX…';
+  try {
+    const res = await invoke('install_ovsx_extension', { downloadUrl: e.downloadUrl });
+    if (res.kind === 'theme' && res.themes.length) {
+      const t = res.themes[0];
+      const id = 'ovsx-' + e.namespace + '-' + e.name;
+      customThemes[id] = ovsxThemeToLumina({ colors: t.colors, tokenColors: t.token_colors, type: t.theme_type || 'dark' }, t.label || e.displayName);
+      persistCustomThemes();
+      applyTheme(id);
+      if (st) st.textContent = 'Tema "' + t.label + '" terpasang & diterapkan. Ganti tema lewat View > Color Theme.';
+      logOutput('Extension terpasang (theme): ' + e.namespace + '.' + e.name + ' v' + e.version);
+    } else if (res.kind === 'snippet' && res.snippets.length) {
+      res.snippets.forEach((pack) => {
+        const lang = (pack.language || '').toLowerCase();
+        const arr = [];
+        const obj = pack.snippets || {};
+        Object.keys(obj).forEach((key) => {
+          const s = obj[key] || {};
+          arr.push({ label: key, prefix: s.prefix ? (Array.isArray(s.prefix) ? s.prefix[0] : s.prefix) : key, body: s.body || '', description: s.description || '' });
+        });
+        if (arr.length) installedSnippets[lang] = arr;
+      });
+      persistSnippets(); applySnippetProvider();
+      if (st) st.textContent = 'Snippet pack terpasang (' + res.snippets.map((p) => p.language).join(', ') + '). Coba ketik prefix-nya di editor.';
+      logOutput('Extension terpasang (snippet): ' + e.namespace + '.' + e.name + ' v' + e.version);
+    } else {
+      if (st) st.textContent = 'Extension ini tidak berisi theme/snippet pack — tidak bisa di-install di LuminaCode (butuh extension host VS Code). Browse-only.';
+    }
+  } catch (err) {
+    if (st) st.textContent = 'Gagal install: ' + err;
+    logOutput('Extension gagal install: ' + e.namespace + '.' + e.name + ' — ' + err);
+  }
 }
 
 // ---------- Wire up ----------
 $('btn-open-folder').onclick = openFolderFlow;
-$('btn-tree-new-file').onclick = createNewFile;
+$('btn-tree-new-file').onclick = createNewFileOnDisk;
 $('btn-tree-new-folder').onclick = createNewFolder;
 $('btn-tree-refresh').onclick = () => { if (rootFolder) setRootFolder(rootFolder); };
 $('btn-tree-collapse').onclick = () => { document.querySelectorAll('.tree-children').forEach((x) => x.remove()); document.querySelectorAll('.tree-item.dir .chev').forEach((c) => c.textContent = '▸'); };
 $('btn-save-settings').onclick = () => { readSettingsForm(); $('set-test-result').textContent = 'Settings tersimpan lokal.'; };
 $('btn-test-conn').onclick = refreshModels;
 $('btn-ai-send').onclick = sendAi;
-$('btn-ai-new').onclick = () => { aiGen++; aiBusy = false; hideThinking(); chatHistory.length = 0; lastAiAnswer = ''; $('chat-log').innerHTML = ''; $('btn-ai-apply').disabled = true; $('btn-ai-copy').disabled = true; $('btn-ai-send').disabled = false; $('ai-input').focus(); };
-$('ai-model').onchange = (e) => { settings.model = e.target.value; saveSettings(); syncSettingsForm(); };
+$('btn-ai-new').onclick = newChat;
+$('ai-model-btn').onclick = (e) => { e.stopPropagation(); toggleModelMenu(); };
+$('ai-model-chip').onclick = (e) => { e.stopPropagation(); toggleModelMenu(); };
+$('btn-ai-history').onclick = () => toggleChatHistory();
+$('btn-ai-close').onclick = () => toggleSecondary(false);
+$('ai-history-search').addEventListener('input', (e) => renderChatList(e.target.value));
 $('set-model').onchange = () => { readSettingsForm(); syncSettingsForm(); };
 $('btn-split').onclick = toggleSplit;
 $('btn-md-preview').onclick = toggleMdPreview;
@@ -1892,10 +3089,26 @@ $('st-branch').onclick = openBranchPicker;
 $('btn-branch-close').onclick = () => $('branch-modal').classList.add('hidden');
 $('branch-modal').addEventListener('click', (e) => { if (e.target.id === 'branch-modal') $('branch-modal').classList.add('hidden'); });
 $('btn-term-close').onclick = () => $('bottom-panel').classList.add('hidden');
-$('btn-term-clear').onclick = () => { if (xterm) xterm.clear(); };
+$('btn-term-clear').onclick = () => clearTerminal();
+$('btn-term-new-menu').onclick = (e) => {
+  e.stopPropagation();
+  const r = e.target.getBoundingClientRect();
+  showPopup([
+    ['New Terminal: PowerShell', 'Ctrl+Shift+`', () => newTerminal('powershell')],
+    ['New Terminal: cmd', null, () => newTerminal('cmd')],
+    ['New Terminal: Git Bash', null, () => newTerminal('gitbash')],
+    ['Split Terminal', 'Ctrl+Shift+5', () => splitTerminalAction()],
+    ['—'],
+    ['Configure Terminal Settings', null, () => showPanel('settings')],
+    ['Select Default Profile: PowerShell', null, () => setTermShell('powershell'), { check: termShell === 'powershell' }],
+    ['Select Default Profile: cmd', null, () => setTermShell('cmd'), { check: termShell === 'cmd' }],
+    ['Select Default Profile: Git Bash', null, () => setTermShell('gitbash'), { check: termShell === 'gitbash' }],
+  ], r.left, r.bottom + 4);
+};
+$('btn-term-plus').onclick = () => newTerminal();
 $('btn-term-restart').onclick = restartTerminal;
-$('btn-term-new').onclick = newTerminal;
-$('btn-term-kill').onclick = killTerminal;
+$('btn-term-new').onclick = () => newTerminal();
+$('btn-term-kill').onclick = () => killTerminal();
 $('term-shell').onchange = (e) => setTermShell(e.target.value);
 $('st-errors').onclick = () => { const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('problems'); renderProblems(); };
 $('btn-welcome-close').onclick = closeWelcome;
@@ -1913,19 +3126,47 @@ $('symbol-input').addEventListener('keydown', (e) => {
     if (items[0]) { closeSymbolPalette(); window.goToLine(items[0].line); }
   }
 });
+$('quickopen-input').addEventListener('input', (e) => renderQuickOpenList(e.target.value));
+$('quickopen-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeQuickFile();
+  if (e.key === 'Enter') {
+    const items = $('quickopen-list')._items || [];
+    if (items[0]) { closeQuickFile(); openFile(items[0].path); }
+  }
+});
+$('btn-quickopen-close').onclick = closeQuickFile;
+$('quickopen-modal').addEventListener('click', (e) => { if (e.target.id === 'quickopen-modal') closeQuickFile(); });
+$('btn-recent-close').onclick = () => $('recent-modal').classList.add('hidden');
+$('recent-modal').addEventListener('click', (e) => { if (e.target.id === 'recent-modal') $('recent-modal').classList.add('hidden'); });
+// v2.6: tombol window kustom (title bar) + double-click title = maximize.
+$('btn-win-min').onclick = async () => { const w = getTauriWindow(); if (w) { try { await w.minimize(); } catch (e) {} } };
+$('btn-win-max').onclick = async () => {
+  const w = getTauriWindow(); if (!w) return;
+  try { if (await w.isMaximized()) await w.unmaximize(); else await w.maximize(); } catch (e) {}
+};
+$('btn-win-close').onclick = () => closeWindowApp();
+$('menubar').addEventListener('dblclick', async (e) => {
+  if (e.target.closest('button')) return;
+  const w = getTauriWindow(); if (!w) return;
+  try { if (await w.isMaximized()) await w.unmaximize(); else await w.maximize(); } catch (e2) {}
+});
+$('empty-agent-cta').onclick = () => openAiPanel();
 document.querySelectorAll('.ptab[data-ptab]').forEach((b) => b.onclick = () => showBottomTab(b.dataset.ptab));
 $('btn-scm-commit').onclick = doCommit;
 $('scm-message').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doCommit(); } });
 $('btn-run-file').onclick = runActiveFile;
-$('ext-search').addEventListener('input', (e) => { const q = e.target.value.toLowerCase(); document.querySelectorAll('.ext-item').forEach((el) => { el.style.display = el.textContent.toLowerCase().includes(q) ? '' : 'none'; }); });
-$('btn-ai-apply').onclick = () => {
-  if (!lastAiAnswer) return;
-  takeSnapshot(activeTab(), 'Apply AI');
-  const code = largestCodeBlock(lastAiAnswer);
-  insertTextAtCursor(code !== null ? code : lastAiAnswer);
-};
+let ovsxSearchTimer = null;
+$('ext-search').addEventListener('input', (e) => { clearTimeout(ovsxSearchTimer); ovsxSearchTimer = setTimeout(() => searchOvsx(e.target.value), 400); });
+$('btn-ai-apply').onclick = () => openAiDiffModal();
+$('btn-ai-diff-accept').onclick = acceptAiDiff;
+$('btn-ai-diff-reject').onclick = closeAiDiffModal;
+$('ai-diff-modal').addEventListener('click', (e) => { if (e.target.id === 'ai-diff-modal') closeAiDiffModal(); });
 $('btn-ai-copy').onclick = () => { if (lastAiAnswer) navigator.clipboard.writeText(lastAiAnswer); };
-$('ai-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendAi(); } });
+$('ai-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendAi(); return; }
+  if (e.key === 'Escape') { const mp = $('ai-mention-popup'); if (mp) mp.classList.add('hidden'); return; }
+  setTimeout(() => updateMentionPopup(), 0);
+});
 $('palette-input').addEventListener('input', (e) => renderPaletteList(e.target.value));
 $('palette-input').addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closePalette();
@@ -1950,29 +3191,66 @@ $('btn-goto-cancel').onclick = closeGoToLine;
 $('goto-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('btn-goto-go').click(); if (e.key === 'Escape') closeGoToLine(); });
 
 let ctrlK = false;
+// v2.6: shortcut VS Code lengkap. Aturan: shortcut yang mengetik ke PTY
+// (Ctrl+W / Ctrl+L / Ctrl+N di dalam terminal) TIDAK dibajak — fokus di
+// xterm dibiarkan ke shell (PSReadLine). Ctrl+K S = Save All,
+// Ctrl+K Ctrl+S = Keyboard Shortcuts (dibedakan via e.ctrlKey).
+function inTerminalTarget(e) { return !!(e.target && e.target.closest && e.target.closest('#term-xterm, #term-xterm-2')); }
+function edAction(id) { if (editor) { const a = editor.getAction(id); if (a) a.run(); } }
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (ctrlK && (e.key === 't' || e.key === 'T')) { e.preventDefault(); ctrlK = false; openPalette('Color Theme'); return; }
   if (ctrlK && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); ctrlK = false; openFolderFlow(); return; }
-  if (ctrlK && (e.key === 's' || e.key === 'S')) { e.preventDefault(); ctrlK = false; openShortcutsModal(); return; }
+  if (ctrlK && (e.key === 's' || e.key === 'S')) { e.preventDefault(); ctrlK = false; if (e.ctrlKey) openShortcutsModal(); else saveAllTabs(); return; }
   if (ctrlK && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); ctrlK = false; toggleZenMode(); return; }
-  if (mod && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); ctrlK = true; setTimeout(() => { ctrlK = false; }, 1200); return; }
+  if (mod && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); ctrlK = true; setTimeout(() => { ctrlK = false; }, 1200); return; }
+  if (e.key === 'F5') { e.preventDefault(); runActiveFile(); return; }
+  if (e.key === 'F8' && !e.shiftKey) { e.preventDefault(); goToProblem(1); return; }
+  if (e.key === 'F8' && e.shiftKey) { e.preventDefault(); goToProblem(-1); return; }
+  if (e.key === 'F12' && !e.shiftKey) { e.preventDefault(); edAction('editor.action.revealDefinition'); return; }
+  if (e.key === 'F12' && e.shiftKey) { e.preventDefault(); edAction('editor.action.referenceSearch.trigger'); return; }
   if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openPalette(); }
   else if (mod && e.shiftKey && (e.key === 'E' || e.key === 'e')) { e.preventDefault(); showPanel('explorer'); }
   else if (mod && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); showPanel('search'); $('search-input').focus(); }
+  else if (mod && e.shiftKey && (e.key === 'H' || e.key === 'h')) { e.preventDefault(); showPanel('search'); const r = $('search-replace'); if (r) r.focus(); }
   else if (mod && e.shiftKey && (e.key === 'G' || e.key === 'g')) { e.preventDefault(); showPanel('scm'); }
   else if (mod && e.shiftKey && (e.key === 'D' || e.key === 'd')) { e.preventDefault(); showPanel('run'); }
   else if (mod && e.shiftKey && (e.key === 'X' || e.key === 'x')) { e.preventDefault(); showPanel('extensions'); }
   else if (mod && e.shiftKey && (e.key === 'O' || e.key === 'o')) { e.preventDefault(); openSymbolPalette(); }
   else if (mod && e.shiftKey && (e.key === 'S' || e.key === 's')) { e.preventDefault(); saveAllTabs(); }
+  else if (mod && e.shiftKey && (e.key === 'N' || e.key === 'n')) { e.preventDefault(); openNewWindow(); }
+  else if (mod && e.shiftKey && (e.key === 'M' || e.key === 'm')) { e.preventDefault(); const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('problems'); renderProblems(); }
+  else if (mod && e.shiftKey && (e.key === 'U' || e.key === 'u')) { e.preventDefault(); const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('output'); }
+  else if (mod && e.shiftKey && (e.key === 'Y' || e.key === 'y')) { e.preventDefault(); const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('debug'); }
+  else if (mod && e.shiftKey && (e.key === 'B' || e.key === 'b')) { e.preventDefault(); runActiveFile(); }
   else if (mod && e.shiftKey && e.key === '`') { e.preventDefault(); newTerminal(); }
+  else if (mod && e.shiftKey && e.key === '5') { e.preventDefault(); splitTerminalAction(); }
+  else if (mod && e.shiftKey && (e.key === 'K' || e.key === 'k')) { e.preventDefault(); edAction('editor.action.deleteLines'); }
   else if (mod && e.shiftKey && e.altKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); formatDocument(); }
+  else if (mod && e.shiftKey && e.altKey && (e.key === 'A' || e.key === 'a')) { e.preventDefault(); toggleBlockComment(); }
   else if (mod && (e.key === 'g' || e.key === 'G')) { e.preventDefault(); openGoToLine(); }
   else if (mod && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); openFileFlow(); }
   else if (mod && (e.key === 's' || e.key === 'S')) { e.preventDefault(); saveActiveTab(); }
-  else if (mod && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); openPalette(); }
+  else if (mod && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); openQuickFile(); }
+  else if (mod && (e.key === 't' || e.key === 'T')) { e.preventDefault(); openQuickFile(); }
+  else if (mod && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); openRecentProjects(); }
+  else if (mod && (e.key === 'n' || e.key === 'N')) { if (inTerminalTarget(e)) return; e.preventDefault(); createUntitledTab(); }
+  else if (mod && (e.key === 'w' || e.key === 'W')) {
+    if (inTerminalTarget(e)) return;
+    e.preventDefault();
+    if (activeTabId) closeTab(activeTabId);
+    else if (welcomeVisible) closeWelcome();
+  }
+  else if (mod && (e.key === 'l' || e.key === 'L')) { if (inTerminalTarget(e)) return; e.preventDefault(); openAiPanel(); }
+  else if (mod && (e.key === 'd' || e.key === 'D')) { e.preventDefault(); edAction('editor.action.addSelectionToNextFindMatch'); }
+  else if (mod && (e.key === '/' || e.key === '?')) { e.preventDefault(); toggleLineComment(); }
   else if (mod && (e.key === 'b' || e.key === 'B') && !e.shiftKey && !e.altKey) { e.preventDefault(); toggleSidebar(); }
   else if (mod && e.altKey && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); toggleSecondary(); }
+  else if (e.altKey && (e.key === 'z' || e.key === 'Z')) { e.preventDefault(); settings.wordWrap = !settings.wordWrap; saveSettings(); applyEditorOptions(); syncSettingsForm(); }
+  else if (mod && e.shiftKey && e.altKey && e.key === 'ArrowUp') { e.preventDefault(); edAction('editor.action.copyLinesUpAction'); }
+  else if (mod && e.shiftKey && e.altKey && e.key === 'ArrowDown') { e.preventDefault(); edAction('editor.action.copyLinesDownAction'); }
+  else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); edAction('editor.action.moveLinesUpAction'); }
+  else if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); edAction('editor.action.moveLinesDownAction'); }
   else if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); zoomIn(); }
   else if (mod && e.key === '-') { e.preventDefault(); zoomOut(); }
   else if (mod && e.key === '0') { e.preventDefault(); zoomReset(); }
@@ -1984,13 +3262,59 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- Init ----------
-const APP_VERSION = '2.5.12.2026';
+const APP_VERSION = '2.6.12.2026';
 document.documentElement.dataset.theme = settings.theme;
 $('welcome-version').textContent = APP_VERSION;
 $('shortcuts-version').textContent = APP_VERSION;
+initLogos();
+loadChats();
 syncSettingsForm();
+if (customThemes[settings.theme]) applyTheme(settings.theme);
 renderRecentFolders();
+renderTermList();
+updateTermStatus();
+const termSel = $('term-shell'); if (termSel) termSel.value = termShell;
+updateAiGreeting();
+wireAiDrop();
+// v2.6: marked.js di-load EAGER + di-probe saat startup (bug #1) —
+// hasilnya dicatat di Output supaya ketahuan kalau renderer fallback.
+loadMarked().then(() => {
+  logOutput('LuminaCode ' + APP_VERSION + ' siap. Markdown renderer: ' + (markedState === 'ok' ? 'marked.js OK' : 'FALLBACK bawaan (marked.js tidak tersedia — jawaban AI tetap ke-render).'));
+});
 // initMonaco() TIDAK dipanggil di sini — lazy saat file pertama dibuka (hemat RAM startup).
+// Jendela baru (File > New Window) membuka folder yang diteruskan sekali-pakai.
+const openOnce = localStorage.getItem('luminacode.openFolderOnce');
+if (openOnce) { localStorage.removeItem('luminacode.openFolderOnce'); rootFolder = openOnce; }
 if (rootFolder) setRootFolder(rootFolder);
-if (!tabs.length && welcomeOpen) showWelcome();
+if (!tabs.length) showWelcome();
 if (!settings.baseUrl) $('ai-status').textContent = 'Isi Base URL + API key 9router di Settings dulu.';
+
+// ---------- Test hook v2.6 ----------
+// Dipakai tes jsdom (tests/run-tests.mjs). Bukan API publik — hanya
+// mengekspos fungsi internal supaya perilaku bisa diverifikasi otomatis.
+window.__lcTest = {
+  get tabs() { return tabs; },
+  get activeTabId() { return activeTabId; },
+  get settings() { return settings; },
+  get chats() { return chats; },
+  get terminals() { return terminals; },
+  get markedState() { return markedState; },
+  renderAiMarkdown, fallbackMarkdown, computeLineDiff, setModel, newChat, saveCurrentChat,
+  pushChatMessage(role, content) { chatHistory.push({ role, content }); trimChatHistory(); },
+  closeTab, closeAllTabs, showTab, clearEditorArea, createUntitledTab, showWelcome,
+  updateAiGreeting, loadChats, persistChats, addAttachment, renderAttachments,
+  get aiAttachments() { return aiAttachments; },
+  get welcomeVisible() { return welcomeVisible; },
+  openQuickFile, closeQuickFile, renderQuickOpenList,
+  get workspaceFiles() { return workspaceFiles; },
+  // Pasang Monaco tiruan untuk tes (tanpa CDN): {editor, monacoReady}.
+  setMonacoMock(ed, mon) {
+    editor = ed; monacoReady = true;
+    if (mon) window.monaco = mon;
+  },
+  openTestTab(name, content) {
+    const t = { id: 'tab-test-' + Date.now() + '-' + Math.floor(Math.random() * 1e6), path: '/tmp/' + name, name, language: langFor(name), dirty: false, content, draft: null };
+    tabs.push(t); activeTabId = t.id; showTab(t); renderTabs(); renderStatus();
+    return t;
+  },
+};
