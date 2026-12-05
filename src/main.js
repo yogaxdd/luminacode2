@@ -1,4 +1,4 @@
-/* LuminaCode 2.8.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+/* LuminaCode 2.8.1.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
    Referensi tampilan: vscode.dev (VS Code for the Web, tema default
    Dark Modern) + source microsoft/vscode (commit 7362e1a) — dipakai
    sebagai REFERENSI UI saja (layout, ukuran, warna, ikon, label),
@@ -2296,7 +2296,7 @@ const MENUS = {
     ['Show All Commands', null, () => openPalette()],
     ['Keyboard Shortcuts', 'Ctrl+K Ctrl+S', openShortcutsModal],
     ['Welcome Page', null, openWelcomePage],
-    ['About LuminaCode', null, () => alert('LuminaCode 2.8.12.2026\nEditor super ringan gaya VS Code (Tauri + Rust).\nReferensi tampilan: vscode.dev (Dark Modern).\nAI: 9router, 6 model CodePad + Agent Mode + Auto-apply + MCP stdio.\nIntelliSense: provider Monaco (tanpa language server).\nmarked.js + xterm.js di-bundle lokal.\nRAM idle target 100–180 MB — tanpa Electron, tanpa language server.')],
+    ['About LuminaCode', null, () => alert('LuminaCode 2.8.1.12.2026\nEditor super ringan gaya VS Code (Tauri + Rust).\nReferensi tampilan: vscode.dev (Dark Modern).\nAI: 9router, 6 model CodePad + Agent Mode + Auto-apply + MCP stdio.\nIntelliSense: provider Monaco (tanpa language server).\nmarked.js + xterm.js di-bundle lokal.\nRAM idle target 100–180 MB — tanpa Electron, tanpa language server.')],
   ],
 };
 let openMenuName = null;
@@ -2780,19 +2780,52 @@ async function renderAiMarkdown(text) {
   try { return sanitizeAiHtml(fallbackMarkdown(text)); }
   catch (e) { return escapeHtml(text); }
 }
-// Tombol Copy per blok kode di jawaban AI (tanpa emoji).
+// Tombol Copy + header + collapse per blok kode di jawaban AI.
+// v2.8.1: dulu tombol Copy diposisikan absolute di dalam <pre> sehingga
+// menumpuk di atas kode, dan <pre> bisa meluber keluar panel. Sekarang
+// tiap <pre> dibungkus .code-block (max-width 100%, overflow di dalam
+// blok saja) dengan header berisi label bahasa + tombol Copy — tombol
+// tidak pernah menumpuk di atas kode. Blok >25 baris mulai dalam
+// keadaan ter-collapse ("Lihat kode (N baris)") supaya jawaban panjang
+// tetap bisa dibaca.
+const CODE_BLOCK_COLLAPSE_LINES = 25;
 function addCodeCopyButtons(el) {
   el.querySelectorAll('pre').forEach((pre) => {
+    if (pre.parentElement && pre.parentElement.classList.contains('code-block')) return;
+    const code = pre.querySelector('code');
+    const lang = (code && code.className.match(/language-([\w+-]+)/) || [])[1] || '';
+    const lines = (code ? code.textContent : pre.textContent).replace(/\n$/, '').split('\n').length;
+    const wrap = document.createElement('div');
+    wrap.className = 'code-block';
+    const head = document.createElement('div');
+    head.className = 'code-block-head';
+    const label = document.createElement('span');
+    label.className = 'code-block-lang';
+    label.textContent = lang || 'kode';
     const btn = document.createElement('button');
     btn.type = 'button'; btn.className = 'code-copy-btn'; btn.textContent = 'Copy';
     btn.onclick = () => {
-      const code = pre.querySelector('code');
       const txt = code ? code.textContent : pre.textContent;
       navigator.clipboard.writeText(txt).then(() => {
         btn.textContent = 'Disalin'; setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
       }).catch(() => { btn.textContent = 'Gagal'; setTimeout(() => { btn.textContent = 'Copy'; }, 1200); });
     };
-    pre.appendChild(btn);
+    head.appendChild(label);
+    head.appendChild(btn);
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(head);
+    wrap.appendChild(pre);
+    if (lines > CODE_BLOCK_COLLAPSE_LINES) {
+      wrap.classList.add('collapsed');
+      const tog = document.createElement('button');
+      tog.type = 'button'; tog.className = 'code-block-toggle';
+      tog.textContent = 'Lihat kode (' + lines + ' baris)';
+      tog.onclick = () => {
+        const open = wrap.classList.toggle('collapsed');
+        tog.textContent = open ? 'Lihat kode (' + lines + ' baris)' : 'Sembunyikan kode';
+      };
+      wrap.appendChild(tog);
+    }
   });
 }
 async function addChatMsg(role, text, isErr) {
@@ -2817,27 +2850,37 @@ function updateAiGreeting() {
   const g = $('ai-greeting'); if (!g) return;
   g.style.display = $('chat-log').children.length ? 'none' : '';
 }
-// v2.6: animasi AI mengetik (typewriter) — jawaban muncul bertahap,
+// v2.8.1: animasi AI mengetik (typewriter) — jawaban muncul bertahap,
 // bukan sekaligus. Selama mengetik tampil teks polos + kursor; di akhir
 // diganti render Markdown penuh (tebal, kode, list).
+// Optimisasi: pacing berbasis waktu lewat requestAnimationFrame (bukan
+// setTimeout per langkah), dan scroll hanya kalau user memang sudah di
+// bawah — dulu tiap langkah memaksa scrollTop + layout ulang, yang
+// bikin jank pada jawaban panjang.
 async function typeAiAnswer(text) {
   const log = $('chat-log');
   const el = document.createElement('div');
   el.className = 'chat-msg ai typing';
   log.appendChild(el);
-  log.scrollTop = log.scrollHeight;
-  const step = Math.max(4, Math.round(text.length / 120)); // ~120 langkah, ~2 detik
-  let shown = 0;
-  while (shown < text.length) {
-    shown = Math.min(text.length, shown + step);
-    el.textContent = text.slice(0, shown) + '▍';
-    log.scrollTop = log.scrollHeight;
-    await new Promise((r) => setTimeout(r, 16));
-  }
+  const nearBottom = () => (log.scrollHeight - log.scrollTop - log.clientHeight) < 80;
+  if (nearBottom()) log.scrollTop = log.scrollHeight;
+  const raf = window.requestAnimationFrame || ((cb) => setTimeout(() => cb(Date.now()), 16));
+  const DURATION_MS = 1800;
+  const start = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  await new Promise((resolve) => {
+    const frame = (now) => {
+      const t = Math.min(1, ((now || Date.now()) - start) / DURATION_MS);
+      const shown = t >= 1 ? text.length : Math.max(1, Math.floor(text.length * t));
+      el.textContent = text.slice(0, shown) + '▍';
+      if (nearBottom()) log.scrollTop = log.scrollHeight;
+      if (t < 1) raf(frame); else resolve();
+    };
+    raf(frame);
+  });
   el.classList.remove('typing');
   el.innerHTML = await renderAiMarkdown(text);
   addCodeCopyButtons(el);
-  log.scrollTop = log.scrollHeight;
+  if (nearBottom()) log.scrollTop = log.scrollHeight;
   updateAiGreeting();
   return el;
 }
@@ -2918,6 +2961,16 @@ const AGENT_MAX_ROUNDS = 5;
 const AGENT_READ_MAX_BYTES = 100000; // 100 KB per file
 const AGENT_TOTAL_READ_BUDGET = 200000; // 200 KB total isi file per pesan
 const AGENT_READ_RE = /\[READ:\s*([^\]\n]+)\]/g;
+// v2.8.1 hemat token (studi opencode §6.3): file aktif dipotong,
+// baca per chunk, grep/glob dulu sebelum baca utuh, riwayat di-dedup,
+// compaction ringan tanpa LLM, bar pemakaian token di panel AI.
+const ACTIVE_FILE_MAX_CHARS = 20000; // ~5.000 token — sisanya via [READ:] chunk
+const CONTEXT_COMPACT_THRESHOLD_TOKENS = 60000;
+const GREP_MAX_RESULTS = 100;
+const GLOB_MAX_RESULTS = 100;
+const GREP_MAX_FILES = 200;
+const GREP_SKIP_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'exe', 'dll', 'so', 'zip', 'tar', 'gz', 'pdf', 'mp3', 'mp4', 'wav', 'ttf', 'otf', 'woff', 'woff2', 'pyc', 'class', 'bin', 'dat', 'db', 'sqlite']);
+function estimateTokens(text) { return Math.ceil(((text || '').length) / 4); } // heuristik opencode: chars ÷ 4
 
 // Bangun struktur folder sebagai teks (dipakai konteks AI + @folder).
 // Pakai list_dir yang sudah ada; skip folder sampah; dibatasi entri +
@@ -2963,13 +3016,19 @@ function resolveAgentPath(rel) {
 }
 
 // Ambil semua blok [READ: path] dari jawaban AI (unik, sesuai urutan).
+// v2.8.1: dukung chunk — [READ: file.py offset=120 limit=80].
+// Kembalikan [{path, offset, limit}] (offset/limit 0 = dari awal / utuh).
 function parseReadBlocks(text) {
   const out = [];
   AGENT_READ_RE.lastIndex = 0;
   let m;
   while ((m = AGENT_READ_RE.exec(text || ''))) {
-    const p = (m[1] || '').trim();
-    if (p && !out.includes(p)) out.push(p);
+    const raw = (m[1] || '').trim();
+    if (!raw) continue;
+    const om = raw.match(/\boffset\s*=\s*(\d+)/i);
+    const lm = raw.match(/\blimit\s*=\s*(\d+)/i);
+    const p = raw.replace(/\b(offset|limit)\s*=\s*\d+/gi, '').trim();
+    if (p && !out.some((o) => o.path === p)) out.push({ path: p, offset: om ? parseInt(om[1], 10) : 0, limit: lm ? parseInt(lm[1], 10) : 0 });
   }
   return out;
 }
@@ -2977,6 +3036,129 @@ function parseReadBlocks(text) {
 // bukan isi yang boleh dilihat user.
 function stripReadBlocks(text) {
   return (text || '').replace(/\[READ:\s*[^\]\n]+\]\n?/g, '').trim();
+}
+// ---------- Cari di project v2.8.1 — [GREP:] / [GLOB:] ----------
+// ala opencode: grep/glob DULU untuk menemukan lokasi, baru baca chunk
+// yang relevan — jangan minta READ file utuh bila hanya butuh satu baris.
+// [GREP: pola] = cari di seluruh project; [GREP: pola in src] = batasi
+// ke folder/file itu. Pola literal (case-sensitive); awalan "re:" = regex.
+// [GLOB: **/*.py] = cari path yang cocok pola (mendukung **, *, ?).
+const AGENT_GREP_RE = /\[GREP:\s*([^\]\n]+)\]/g;
+const AGENT_GLOB_RE = /\[GLOB:\s*([^\]\n]+)\]/g;
+function parseGrepBlocks(text) {
+  const out = [];
+  AGENT_GREP_RE.lastIndex = 0;
+  let m;
+  while ((m = AGENT_GREP_RE.exec(text || ''))) {
+    const raw = (m[1] || '').trim();
+    if (!raw) continue;
+    const im = raw.match(/^(.+?)\s+in\s+(\S+)\s*$/i);
+    const pattern = (im ? im[1] : raw).trim();
+    const scope = im ? im[2].trim() : '';
+    if (pattern && !out.some((o) => o.pattern === pattern && o.scope === scope)) out.push({ pattern, scope });
+  }
+  return out;
+}
+function parseGlobBlocks(text) {
+  const out = [];
+  AGENT_GLOB_RE.lastIndex = 0;
+  let m;
+  while ((m = AGENT_GLOB_RE.exec(text || ''))) {
+    const p = (m[1] || '').trim();
+    if (p && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+function stripGrepBlocks(text) {
+  return (text || '').replace(/\[GREP:\s*[^\]\n]+\]\n?/g, '').trim();
+}
+function stripGlobBlocks(text) {
+  return (text || '').replace(/\[GLOB:\s*[^\]\n]+\]\n?/g, '').trim();
+}
+// Cocokkan path relatif dengan pola glob (** = lintas folder, * = dalam
+// satu folder, ? = satu karakter).
+function globMatch(pattern, path) {
+  const pp = pattern.split('/').filter((s) => s !== '');
+  const tp = path.split('/').filter((s) => s !== '');
+  const segMatch = (pat, str) => {
+    const re = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+    return re.test(str);
+  };
+  const rec = (pi, ti) => {
+    if (pi === pp.length) return ti === tp.length;
+    if (pp[pi] === '**') {
+      for (let k = ti; k <= tp.length; k++) if (rec(pi + 1, k)) return true;
+      return false;
+    }
+    if (ti >= tp.length) return false;
+    return segMatch(pp[pi], tp[ti]) && rec(pi + 1, ti + 1);
+  };
+  return rec(0, 0);
+}
+// Kumpulkan daftar file project (relatif terhadap root) — dipakai GREP
+// dan GLOB. Dibatasi jumlah file + skip folder sampah dan file binary.
+async function collectProjectFiles(root, maxFiles) {
+  const files = [];
+  const walk = async (dir) => {
+    if (files.length >= maxFiles) return;
+    let entries = [];
+    try { entries = await invoke('list_dir', { path: dir }); } catch (e) { return; }
+    for (const en of entries) {
+      if (files.length >= maxFiles) return;
+      if (en.is_dir) {
+        if (AGENT_SKIP_DIRS.has(en.name)) continue;
+        await walk(en.path);
+      } else {
+        const ext = (en.name.split('.').pop() || '').toLowerCase();
+        if (GREP_SKIP_EXT.has(ext)) continue;
+        files.push(en.path);
+      }
+    }
+  };
+  await walk(root);
+  return files;
+}
+async function grepProject(pattern, scope) {
+  if (!rootFolder) return { matches: [], scanned: 0, truncated: false };
+  const isRe = /^re:/i.test(pattern);
+  const needle = isRe ? pattern.slice(3) : pattern;
+  let re = null;
+  if (isRe) { try { re = new RegExp(needle); } catch (e) { return { matches: [], scanned: 0, error: 'regex tidak valid: ' + e.message }; } }
+  let base = rootFolder;
+  if (scope) {
+    const abs = resolveAgentPath(scope);
+    if (!abs) return { matches: [], scanned: 0, error: 'scope "' + scope + '" di luar folder project' };
+    base = abs;
+  }
+  const files = await collectProjectFiles(base, GREP_MAX_FILES);
+  const matches = [];
+  let truncated = false;
+  for (const f of files) {
+    if (matches.length >= GREP_MAX_RESULTS) { truncated = true; break; }
+    let content = '';
+    try { content = await invoke('read_text_file', { path: f }); }
+    catch (e) { continue; }
+    if (content.length > 200000) continue; // file terlalu besar — lewati
+    const lines = content.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (matches.length >= GREP_MAX_RESULTS) { truncated = true; break; }
+      const hit = re ? re.test(lines[i]) : lines[i].includes(needle);
+      if (hit) matches.push({ path: f, line: i + 1, preview: lines[i].trim().slice(0, 120) });
+    }
+  }
+  return { matches, scanned: files.length, truncated };
+}
+async function globProject(pattern) {
+  if (!rootFolder) return [];
+  const files = await collectProjectFiles(rootFolder, GLOB_MAX_RESULTS);
+  const root = rootFolder.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+  const out = [];
+  for (const f of files) {
+    const rel = f.replace(/\\/g, '/').replace(root + '/', '');
+    if (globMatch(pattern, rel)) out.push(rel);
+    if (out.length >= GLOB_MAX_RESULTS) break;
+  }
+  return out;
 }
 
 // System prompt Agent: identitas + konteks folder + protokol READ.
@@ -3008,7 +3190,12 @@ function buildAgentSystemPrompt(treeText, agentOn) {
   if (agentOn && rootFolder) {
     lines.push('MODE AGENT AKTIF: kamu adalah agent coding, bukan sekadar penjawab. Kamu bisa:');
     lines.push('(1) MEMBACA isi file project — tulis blok persis seperti ini di jawabanmu (satu file per blok, path relatif terhadap folder project, tanpa .. dan tanpa path absolut):\n[READ: modules/recon.py]\nAplikasi akan membacakan isi file itu untukmu dan mengirimkannya kembali, lalu kamu melanjutkan menjawab. Kamu boleh meminta sampai 5 file per jawaban dan sampai 5 ronde baca. Kalau file tidak ada atau tidak bisa dibaca, kamu akan diberi tahu — lanjutkan menjawab dari info yang ada.');
-    lines.push('(2) MENGUBAH file — JANGAN menulis file langsung. Tulis kode baru dalam blok kode biasa dan jelaskan perubahannya; user menerapkan perubahan lewat tombol Apply (preview diff merah/hijau, Accept/Reject per blok) sebelum ditulis ke disk.');
+    lines.push('(2) MENGUBAH file — kamu yang mengubahnya, BUKAN user. DILARANG menjawab dengan instruksi manual seperti "ganti X di main()", "ubah baris 12 jadi ...", atau menempel blok kode biasa lalu menyuruh user menyalinnya sendiri. Kalau user minta ubah kode, kamu HARUS mengirim perubahanmu dalam format edit di bawah ini (aplikasi yang menerapkannya ke file). Sebelum mengedit, baca dulu file yang mau diubah lewat [READ: ...] supaya potongan kode lama yang kamu cari persis sama dengan isi file.');
+    lines.push('FORMAT EDIT LOKAL (perubahan sebagian file, mis. satu fungsi):\n[EDIT: nama-file.py]\n```search\n<potongan kode lama PERSIS seperti di file>\n```\n```replace\n<potongan kode baru>\n```\nAturan: blok search harus persis sama dengan isi file (termasuk spasi/indentasi) dan hanya muncul SATU kali di file — kalau tidak yakin, [READ:] dulu. Boleh beberapa blok [EDIT: ...] untuk file yang sama atau file berbeda.');
+    lines.push('FORMAT TULIS ULANG (perubahan menyentuh SELURUH file — mis. "terjemahkan seluruh file", "ubah semua X jadi Y", "rapikan seluruh file"): baca dulu SELURUH file lewat [READ: ...], lalu kirim SELURUH isi file yang sudah diubah (bukan hanya bagian yang berubah):\n[REWRITE: nama-file.py]\n```python\n<seluruh isi file baru, lengkap dari baris pertama sampai terakhir>\n```\nJANGAN PERNAH menempel blok kode baru di atas isi file lama — rewrite berarti file lama DIGANTI seluruhnya. JANGAN memotong isi dengan baris seperti "# ..." atau "[sisa sama]" — blok yang tidak lengkap DITOLAK dan kamu harus mengirim ulang yang lengkap.');
+    lines.push('Setelah perubahan diterapkan, aplikasi memberitahumu hasilnya (berhasil/gagal + alasan). Kalau gagal (mis. potongan search tidak ditemukan), perbaiki format editmu dan kirim ulang — jangan menyuruh user memperbaiki manual.');
+    lines.push('(4) MENCARI dulu sebelum membaca — hemat konteks: kalau hanya butuh satu baris/bagian, JANGAN minta READ file utuh. Pakai:\n[GREP: pola] — cari teks di seluruh project (hasil: path + nomor baris + cuplikan, maks 100). Contoh: [GREP: def print_trials]\n[GREP: pola in src] — batasi pencarian ke folder/file itu. Awalan "re:" = regex, mis. [GREP: re:def \\w+\\(]\n[GLOB: **/*.py] — cari file dari pola path (mendukung **, *, ?).\n[READ: file.py offset=120 limit=80] — baca sebagian file saja (dengan nomor baris). Jangan meminta file yang sama dua kali.');
+    lines.push('Jawaban final = RINGKASAN perubahan saja (file apa yang diubah, apa yang berubah, +n/−n baris). JANGAN kirim ulang seluruh isi file ke chat sesudah rewrite — isi file sudah ada di disk, user melihat diff-nya di editor.');
     lines.push('(3) MENJALANKAN perintah terminal — tulis blok persis seperti ini (satu perintah per blok, maks 3 per jawaban):\n[RUN: git status]\nPerintah dijalankan di terminal project (PowerShell/cmd) dan hasilnya dikirim kembali padamu. Setiap perintah dimintakan izin ke user dulu (tombol Izinkan/Tolak) — KECUALI perintah baca saja (ls, dir, cat, type, git status/log/diff) yang jalan otomatis kalau pengaturannya aktif. Perintah berbahaya (rm, format, dsb.) selalu minta izin dan ditandai merah. Kalau perintah ditolak, kamu diberi tahu — lanjutkan dengan cara lain, jangan meminta perintah yang sama berulang kali.');
     lines.push('JANGAN menulis blok [READ: ...] atau [RUN: ...] di jawaban final yang dilihat user; blok itu hanya alat kerja internal. Jawaban final harus berupa penjelasan/kode biasa, tanpa blok itu.');
   }
@@ -3055,7 +3242,104 @@ function stripRunBlocks(text) {
 }
 // Hapus SEMUA blok protokol agent dari jawaban final yang dilihat user.
 function stripAgentBlocks(text) {
-  return stripRunBlocks(stripReadBlocks(stripMcpBlocks(text)));
+  return stripGlobBlocks(stripGrepBlocks(stripEditBlocks(stripRunBlocks(stripReadBlocks(stripMcpBlocks(text))))));
+}
+
+// ---------- Edit agent v2.8.1 — SEARCH/REPLACE + REWRITE ----------
+// v2.8 GAGAL di kasus nyata ("ubah jadi bahasa Indonesia" di pro_trials.py):
+// system prompt menyuruh AI menulis instruksi manual + blok kode biasa,
+// lalu tryAutoApplyAi MENEMPEL blok kode terbesar di posisi kursor —
+// terjemahan nempel di ATAS file, isi Cina di bawahnya tidak berubah.
+// v2.8.1: AI WAJIB mengirim perubahan dalam format edit di bawah ini.
+//   [EDIT: file] + ```search (kode lama persis) + ```replace (kode baru)
+//     → ganti SATU potongan kode yang cocok persis (harus unik di file).
+//   [REWRITE: file] + ```lang (seluruh isi file baru)
+//     → ganti SELURUH isi file (untuk perubahan yang menyentuh semua isi,
+//       mis. terjemahkan seluruh file). JANGAN PERNAH menempel blok baru
+//       di atas isi file lama sebagai hasil edit.
+const AGENT_EDIT_RE = /\[EDIT:\s*([^\]\n]+)\]\s*```search\s*\n([\s\S]*?)```\s*```replace\s*\n([\s\S]*?)```/g;
+const AGENT_REWRITE_RE = /\[REWRITE:\s*([^\]\n]+)\]\s*```(?:([a-zA-Z0-9_+-]*)\s*\n)?([\s\S]*?)```/g;
+function parseEditBlocks(text) {
+  const out = [];
+  AGENT_EDIT_RE.lastIndex = 0;
+  let m;
+  while ((m = AGENT_EDIT_RE.exec(text || ''))) {
+    const path = (m[1] || '').trim();
+    if (path) out.push({ path, search: m[2] || '', replace: m[3] || '' });
+  }
+  return out;
+}
+function parseRewriteBlocks(text) {
+  const out = [];
+  AGENT_REWRITE_RE.lastIndex = 0;
+  let m;
+  while ((m = AGENT_REWRITE_RE.exec(text || ''))) {
+    const path = (m[1] || '').trim();
+    if (path) out.push({ path, code: m[3] || '', lang: (m[2] || '').toLowerCase() });
+  }
+  return out;
+}
+function stripEditBlocks(text) {
+  return (text || '')
+    .replace(/\[EDIT:\s*[^\]\n]+\]\s*```search\s*\n[\s\S]*?```\s*```replace\s*\n[\s\S]*?```\n?/g, '')
+    .replace(/\[REWRITE:\s*[^\]\n]+\]\s*```(?:[a-zA-Z0-9_+-]*\s*\n)?[\s\S]*?```\n?/g, '')
+    .trim();
+}
+// Tolak REWRITE yang tidak lengkap (studi opencode §4.3): model kadang
+// memotong isi dengan baris seperti "# ..." atau "[sisa sama]".
+// Blok seperti itu DITOLAK (bukan ditebak sisanya) — model harus kirim
+// ulang yang lengkap. Penanda potongan hanya dihitung kalau rewrite
+// juga jelas lebih pendek dari file asli (komentar "..." yang sah di
+// dalam string tidak ikut tertolak).
+function isIncompleteRewrite(code, original) {
+  const lines = (code || '').split('\n');
+  const hasPlaceholder = lines.some((l) =>
+    /^\s*\.\.\.\s*$/.test(l)
+    || /^\s*(\/\/|#|--|;|\/\*|\*)\s*\.\.\.\s*(\*\/)?\s*$/.test(l)
+    || /sisa\s+(file|kode|nya|bagian)?\s*(sama|tidak berubah)|rest\s+of\s+the\s+(file|code)\s+(unchanged|same)|bagian\s+lain\s+tidak\s+berubah/i.test(l));
+  if (!hasPlaceholder) return null;
+  const origLines = (original || '').split('\n').length;
+  if (lines.length < origLines * 0.9) return 'berisi penanda potongan (... / sisa sama) dan lebih pendek dari file asli (' + lines.length + ' vs ' + origLines + ' baris)';
+  return null;
+}
+function countCjk(text) {
+  return ((text || '').match(/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/g) || []).length;
+}
+// Terapkan satu SEARCH/REPLACE ke teks. Cari persis dulu; kalau tidak
+// ketemu, coba lagi dengan mengabaikan spasi di ujung tiap baris.
+// Kembalikan {ok, modified} atau {ok:false, reason}.
+function applySearchReplace(original, search, replace) {
+  const norm = (s) => (s || '').replace(/\r\n/g, '\n');
+  const orig = norm(original), sch = norm(search), rep = norm(replace);
+  const countOccurrences = (hay, needle) => {
+    if (!needle) return 0;
+    let n = 0, i = 0;
+    while ((i = hay.indexOf(needle, i)) !== -1) { n++; i += needle.length; }
+    return n;
+  };
+  let n = countOccurrences(orig, sch);
+  if (n === 1) return { ok: true, modified: orig.slice(0, orig.indexOf(sch)) + rep + orig.slice(orig.indexOf(sch) + sch.length) };
+  if (n > 1) return { ok: false, reason: 'potongan search muncul ' + n + ' kali di file (perlu konteks lebih panjang supaya unik)' };
+  // Fallback: abaikan spasi akhir baris (pencocokan per baris, supaya
+  // indeks tetap benar di teks asli).
+  const origLines = orig.split('\n');
+  const schLines = sch.split('\n').map((l) => l.replace(/[ \t]+$/, ''));
+  const trimR = (l) => l.replace(/[ \t]+$/, '');
+  const hits = [];
+  for (let i = 0; i + schLines.length <= origLines.length; i++) {
+    let ok = true;
+    for (let j = 0; j < schLines.length; j++) {
+      if (trimR(origLines[i + j]) !== schLines[j]) { ok = false; break; }
+    }
+    if (ok) hits.push(i);
+  }
+  if (hits.length === 1) {
+    const i = hits[0];
+    const repLines = rep.split('\n');
+    return { ok: true, modified: [...origLines.slice(0, i), ...repLines, ...origLines.slice(i + schLines.length)].join('\n') };
+  }
+  if (hits.length > 1) return { ok: false, reason: 'potongan search muncul ' + hits.length + ' kali di file (perlu konteks lebih panjang supaya unik)' };
+  return { ok: false, reason: 'potongan search tidak ditemukan di file (mungkin isi file sudah berubah — baca ulang file dulu lewat [READ:])' };
 }
 
 // Dialog konfirmasi perintah agent (ala opencode): muncul sebagai pesan
@@ -3260,14 +3544,19 @@ async function addMcpServer() {
   $('mcp-status').textContent = (mcpStatus[srv.id] && mcpStatus[srv.id].connected) ? 'Terhubung.' : 'Gagal connect — lihat status di daftar.';
 }
 
-// ---------- Auto-apply perubahan AI v2.8 ----------
-// Saat ON (default): blok kode terbesar dari jawaban AI langsung ditulis
-// ke file aktif (jalur tulis yang sama dengan Apply/Ctrl+S), lalu editor
-// menampilkan diff inline: baris ditambah = hijau, baris dihapus = garis
-// merah di gutter + hover berisi teks yang dihapus. Bar kecil di atas
-// editor: "AI mengubah <file> — Urungkan / Lihat diff".
+// ---------- Auto-apply perubahan AI v2.8.1 ----------
+// Saat ON (default): perubahan AI diterapkan lewat blok [EDIT:]/[REWRITE:]
+// (SEARCH/REPLACE untuk perubahan lokal, REWRITE untuk tulis ulang
+// seluruh file). v2.8 GAGAL di sini: ia menempel blok kode terbesar di
+// posisi kursor — "ubah jadi bahasa Indonesia" malah nempel terjemahan
+// di ATAS file tanpa mengubah isi Cina di bawahnya. Pola tempel itu
+// SUDAH DIHAPUS TOTAL — tidak ada lagi jalur yang menyisipkan blok kode
+// di kursor/atas file sebagai hasil edit.
+// Editor menampilkan diff inline: baris ditambah = hijau, baris dihapus
+// = garis merah di gutter + hover berisi teks yang dihapus. Bar kecil di
+// atas editor: "AI mengubah <file> — Urungkan / Lihat diff".
 // Pengaman: (1) hanya file di DALAM folder project; (2) hanya kalau prompt
-// user bermaksud mengubah kode (kata kerja ubah/perbaiki/buat/...) —
+// user bermaksud mengubah kode (kata kerja ubah/perbaiki/buat/...);
 // pertanyaan biasa (apa/kenapa/jelaskan) tidak pernah auto-apply;
 // (3) snapshot diambil dulu (File History) + tombol Urungkan mengembalikan
 // isi file persis seperti sebelum edit; (4) setiap auto-apply dicatat di
@@ -3331,52 +3620,158 @@ function setAutoApply(v) {
   const a = $('ai-autoapply'); if (a) a.checked = !!v;
   const b = $('set-autoapply'); if (b) b.checked = !!v;
 }
-async function tryAutoApplyAi(answer, promptText) {
-  const tb = activeTab();
-  if (!tb || !tb.path || tb.preview) return null;
-  if (!isPathInProject(tb.path)) { logOutput('AI Auto-apply dilewati: ' + tb.name + ' di luar folder project.'); return null; }
+let lastAutoApplyBatch = null; // [{tabId, path, original, modified}] — untuk Urungkan
+function normPath(p) { return (p || '').replace(/\\/g, '/').replace(/\/+$/, ''); }
+// Cari tab untuk sebuah path — utamakan tab AKTIF kalau path-nya cocok
+// (kalau ada dua tab dengan path sama, tab aktiflah yang sedang diubah).
+function findTabForPath(abs) {
+  const a = activeTab();
+  if (a && a.path && normPath(a.path) === normPath(abs)) return a;
+  return tabs.find((x) => x.path && normPath(x.path) === normPath(abs)) || null;
+}
+// Tulis isi baru ke file: update model editor kalau tab aktif, lalu simpan.
+async function writeTabContent(tb, content) {
+  if (tb.id === activeTabId && editor && editor.getModel) editor.getModel().setValue(content);
+  tb.draft = content;
+  if (tb.id === activeTabId) { await saveActiveTab(true); }
+  else {
+    await invoke('write_text_file', { path: tb.path, content });
+    tb.content = content; tb.draft = null; tb.dirty = false;
+  }
+}
+// v2.8.1: terapkan SEMUA blok [EDIT:]/[REWRITE:] dari jawaban AI.
+// TIDAK PERNAH menempel blok kode di posisi kursor / di atas file —
+// pola itu yang membuat "ubah jadi bahasa Indonesia" malah nempel
+// terjemahan di atas file tanpa mengubah isi Cina di bawahnya.
+// appliedKeys (Set, opsional): kunci blok yang sudah diterapkan di
+// pengiriman ini — dilewati supaya tidak diterapkan dua kali.
+// Kembalikan {applied:[{path, added, removed}], failed:[{path, reason}], blocksFound}.
+async function applyAgentEdits(answer, appliedKeys, readSet) {
+  const edits = parseEditBlocks(answer);
+  const rewrites = parseRewriteBlocks(answer);
+  const result = { applied: [], failed: [], blocksFound: edits.length + rewrites.length };
+  if (!result.blocksFound) return result;
+  const keys = appliedKeys || new Set();
+  const batch = [];
+  // Studi opencode §5 prioritas 2: model dilarang mengedit file yang
+  // belum dibacanya. Di sini bentuknya peringatan di Output (bukan
+  // pemblokiran — isi file aktif sudah ada di konteks, dan file yang
+  // dibaca di pesan sebelumnya sah untuk diedit).
+  const warnedNoRead = new Set();
+  const warnEditWithoutRead = (relPath) => {
+    if (!readSet) return;
+    const base = (relPath || '').split(/[\\/]/).pop();
+    const activeName = activeTab() ? activeTab().name : '';
+    if (base === activeName) return;
+    if (readSet.has(relPath)) return;
+    if (warnedNoRead.has(relPath)) return;
+    warnedNoRead.add(relPath);
+    logOutput('AI Auto-apply: peringatan — ' + relPath + ' diedit tanpa [READ:] dulu di pengiriman ini (model menebak isinya).');
+  };
+  const readCurrent = async (abs) => {
+    // Utamakan tab AKTIF kalau path-nya cocok — kalau ada dua tab dengan
+    // path sama, tab aktiflah yang sedang dilihat/diubah user.
+    const tb = findTabForPath(abs);
+    if (tb) return { tb, content: (tb.id === activeTabId && editor && editor.getModel) ? editor.getModel().getValue() : (tb.draft != null ? tb.draft : tb.content) };
+    try { return { tb: null, content: await invoke('read_text_file', { path: abs }) }; }
+    catch (e) { return { tb: null, content: null, error: String(e) }; }
+  };
+  for (const rw of rewrites) {
+    const key = 'RW\0' + rw.path + '\0' + rw.code;
+    if (keys.has(key)) continue;
+    keys.add(key);
+    const abs = resolveAgentPath(rw.path);
+    if (!abs) { result.failed.push({ path: rw.path, reason: 'path di luar folder project / tidak valid' }); continue; }
+    warnEditWithoutRead(rw.path);
+    const cur = await readCurrent(abs);
+    if (cur.content == null) { result.failed.push({ path: rw.path, reason: 'file tidak bisa dibaca: ' + (cur.error || 'tidak ada') }); continue; }
+    // v2.8.1 (studi opencode §4.3): tolak REWRITE yang tidak lengkap —
+    // model memotong dengan "... / sisa sama" = file rusak kalau ditebak.
+    const incomplete = isIncompleteRewrite(rw.code, cur.content);
+    if (incomplete) { result.failed.push({ path: rw.path, reason: 'blok REWRITE tidak lengkap (' + incomplete + ') — kirim ulang SELURUH isi file, jangan potong dengan ... / sisa sama' }); continue; }
+    const modified = (rw.code || '').replace(/^\n+/, '').replace(/\s+$/, '') + '\n';
+    if (modified === cur.content) { result.failed.push({ path: rw.path, reason: 'isi baru sama dengan isi lama (tidak ada yang berubah)' }); continue; }
+    if (cur.tb) takeSnapshot(cur.tb, 'Auto-apply AI');
+    try {
+      if (cur.tb) await writeTabContent(cur.tb, modified);
+      else await invoke('write_text_file', { path: abs, content: modified });
+    } catch (e) { result.failed.push({ path: rw.path, reason: 'gagal menulis file: ' + e }); continue; }
+    const diff = computeAutoApplyDiff(cur.content, modified);
+    batch.push({ tabId: cur.tb ? cur.tb.id : null, path: abs, original: cur.content, modified, addedLines: diff.addedLines, removedLines: diff.removedLines });
+    result.applied.push({ path: rw.path, added: diff.addedLines.length, removed: diff.removedLines.length });
+    logOutput('AI Auto-apply (rewrite): ' + rw.path + ' +' + diff.addedLines.length + ' / −' + diff.removedLines.length + ' baris (seluruh file ditulis ulang).');
+  }
+  for (const ed of edits) {
+    const key = 'ED\0' + ed.path + '\0' + ed.search + '\0' + ed.replace;
+    if (keys.has(key)) continue;
+    keys.add(key);
+    const abs = resolveAgentPath(ed.path);
+    if (!abs) { result.failed.push({ path: ed.path, reason: 'path di luar folder project / tidak valid' }); continue; }
+    warnEditWithoutRead(ed.path);
+    const cur = await readCurrent(abs);
+    if (cur.content == null) { result.failed.push({ path: ed.path, reason: 'file tidak bisa dibaca: ' + (cur.error || 'tidak ada') }); continue; }
+    const r = applySearchReplace(cur.content, ed.search, ed.replace);
+    if (!r.ok) { result.failed.push({ path: ed.path, reason: r.reason }); continue; }
+    if (r.modified === cur.content) { result.failed.push({ path: ed.path, reason: 'hasil edit sama dengan isi lama (tidak ada yang berubah)' }); continue; }
+    if (cur.tb) takeSnapshot(cur.tb, 'Auto-apply AI');
+    try {
+      if (cur.tb) await writeTabContent(cur.tb, r.modified);
+      else await invoke('write_text_file', { path: abs, content: r.modified });
+    } catch (e) { result.failed.push({ path: ed.path, reason: 'gagal menulis file: ' + e }); continue; }
+    const diff = computeAutoApplyDiff(cur.content, r.modified);
+    batch.push({ tabId: cur.tb ? cur.tb.id : null, path: abs, original: cur.content, modified: r.modified, addedLines: diff.addedLines, removedLines: diff.removedLines });
+    result.applied.push({ path: ed.path, added: diff.addedLines.length, removed: diff.removedLines.length });
+    logOutput('AI Auto-apply (edit): ' + ed.path + ' +' + diff.addedLines.length + ' / −' + diff.removedLines.length + ' baris.');
+  }
+  if (batch.length) {
+    lastAutoApplyBatch = batch;
+    const primary = batch.find((b) => b.tabId && b.tabId === activeTabId) || batch[0];
+    lastAutoApply = { tabId: primary.tabId, path: primary.path, original: primary.original, modified: primary.modified, addedLines: primary.addedLines, removedLines: primary.removedLines, decorationIds: [] };
+    applyAutoApplyDecorations();
+    const tb = tabs.find((x) => x.id === primary.tabId) || activeTab();
+    if (tb) {
+      const bar = $('ai-autoapply-bar');
+      if (batch.length > 1) {
+        $('ai-autoapply-text').textContent = 'AI mengubah ' + batch.length + ' file (auto-apply): ' + batch.map((b) => b.path.split(/[\\/]/).pop()).join(', ') + '.';
+        if (bar) bar.classList.remove('hidden');
+      } else showAutoApplyBar(tb, primary.addedLines.length, primary.removedLines.length);
+    }
+  }
+  // Kegagalan edit dicatat di Output di sini (satu-satunya tempat) —
+  // supaya AI DAN user sama-sama tahu kenapa edit tidak diterapkan,
+  // baik lewat loop agent maupun lewat tryAutoApplyAi.
+  result.failed.forEach((f) => logOutput('AI Auto-apply gagal (' + f.path + '): ' + f.reason));
+  return result;
+}
+async function tryAutoApplyAi(answer, promptText, appliedKeys, readSet) {
   if (!AUTO_APPLY_INTENT.test(promptText || '')) return null;
-  const blocks = [...(answer || '').matchAll(/```(?:(\w+)\n)?([\s\S]*?)```/g)].map((m) => ({ lang: (m[1] || '').toLowerCase(), code: m[2] }));
-  if (!blocks.length) return null;
-  const cands = blocks.filter((b) => !b.lang || b.lang === tb.language
-    || (tb.language === 'javascript' && (b.lang === 'js' || b.lang === 'jsx'))
-    || (tb.language === 'typescript' && (b.lang === 'ts' || b.lang === 'tsx')));
-  const pick = (cands.length ? cands : blocks).sort((a, b) => b.code.length - a.code.length)[0];
-  const code = pick.code.replace(/^\n+/, '').replace(/\s+$/, '') + '\n';
-  if (!code.trim()) return null;
-  const original = (editor && editor.getModel) ? editor.getModel().getValue() : (tb.draft != null ? tb.draft : tb.content);
-  const pos = (editor && editor.getPosition) ? editor.getPosition() : { lineNumber: 1, column: 1 };
-  let offset = original.length;
-  try { offset = editor.getModel().getOffsetAt(pos); } catch (e) {}
-  // Sama seperti tombol Apply: blok disisipkan di posisi kursor.
-  const modified = original.slice(0, offset) + code + original.slice(offset);
-  if (modified === original) return null;
-  takeSnapshot(tb, 'Auto-apply AI');
-  clearAutoApplyDecorations();
-  if (editor && editor.getModel) editor.getModel().setValue(modified);
-  tb.draft = modified;
-  await saveActiveTab(true);
-  const diff = computeAutoApplyDiff(original, modified);
-  lastAutoApply = { tabId: tb.id, path: tb.path, original, modified, addedLines: diff.addedLines, removedLines: diff.removedLines, decorationIds: [] };
-  applyAutoApplyDecorations();
-  showAutoApplyBar(tb, diff.addedLines.length, diff.removedLines.length);
-  logOutput('AI Auto-apply: ' + tb.name + ' +' + diff.addedLines.length + ' / −' + diff.removedLines.length + ' baris (ditulis ke disk).');
+  const res = await applyAgentEdits(answer, appliedKeys, readSet);
+  if (!res.blocksFound) return null;
+  if (!res.applied.length) {
+    // Alasan gagal sudah dicatat di Output oleh applyAgentEdits.
+    return { applied: false, failed: res.failed };
+  }
   return lastAutoApply;
 }
 async function undoAutoApply() {
-  if (!lastAutoApply) return false;
-  const tb = tabs.find((x) => x.id === lastAutoApply.tabId) || activeTab();
-  if (!tb || tb.path !== lastAutoApply.path) { lastAutoApply = null; hideAutoApplyBar(true); return false; }
-  const original = lastAutoApply.original;
-  if (editor && editor.getModel && tb.id === activeTabId) editor.getModel().setValue(original);
-  tb.draft = original;
-  await saveActiveTab(true);
+  const batch = lastAutoApplyBatch && lastAutoApplyBatch.length ? lastAutoApplyBatch : (lastAutoApply ? [lastAutoApply] : null);
+  if (!batch) return false;
+  let restored = 0;
+  for (const e of batch) {
+    const tb = e.tabId ? tabs.find((x) => x.id === e.tabId) : tabs.find((x) => x.path && normPath(x.path) === normPath(e.path));
+    try {
+      if (tb) await writeTabContent(tb, e.original);
+      else await invoke('write_text_file', { path: e.path, content: e.original });
+      restored++;
+    } catch (err) { logOutput('AI Auto-apply diurungkan gagal untuk ' + e.path + ': ' + err); }
+  }
   clearAutoApplyDecorations();
   lastAutoApply = null;
+  lastAutoApplyBatch = null;
   hideAutoApplyBar(false);
   renderTabs(); renderStatus();
-  logOutput('AI Auto-apply diurungkan: ' + tb.name + ' dikembalikan.');
-  return true;
+  logOutput('AI Auto-apply diurungkan: ' + restored + ' file dikembalikan.');
+  return restored > 0;
 }
 function showAutoApplyDiff() {
   if (!lastAutoApply) return;
@@ -3390,6 +3785,54 @@ function showAutoApplyDiff() {
   const rows = computeLineDiff(lastAutoApply.original, lastAutoApply.modified).slice(0, 2000);
   $('ai-diff-editor').innerHTML = '<div id="diff-body">' + rows.map((r) => '<div class="diff-line ' + (r.type === '+' ? 'add' : r.type === '-' ? 'del' : 'ctx') + '">' + escapeHtml(r.type + ' ' + r.text) + '</div>').join('') + '</div>';
   $('ai-diff-modal').classList.remove('hidden');
+}
+// ---------- Hemat token v2.8.1 (studi opencode §6.3) ----------
+// (4) Jangan kirim ulang isi file yang sama di riwayat: pesan user LAMA
+// yang membawa "File aktif: ..." / hasil READ diganti penanda singkat —
+// hanya pesan terbaru yang membawa isi penuh. Satu file besar yang sama
+// tidak lagi dibayar 5–10 kali di setiap prompt.
+// (5) Compaction ringan tanpa LLM: kalau estimasi konteks > 60 ribu
+// token, hasil READ/RUN lama dibuang (penanda), 4–6 pesan terakhir
+// dipertahankan verbatim.
+function dedupOldMessage(content) {
+  let c = content || '';
+  c = c.replace(/File aktif: ([^\n]+)\n```[\s\S]*?```/g, 'File aktif: $1\n[isi file — lihat pesan terbaru]');
+  c = c.replace(/Isi file ([^\n]+):\n```[\s\S]*?```/g, 'Isi file $1: [sudah dibaca sebelumnya]');
+  c = c.replace(/Hasil perintah "([^"]+)"[\s\S]*?\n```\n[\s\S]*?\n```/g, 'Hasil perintah "$1": [output sudah dipakai]');
+  c = c.replace(/Hasil tool MCP "[^"]+":\n```\n[\s\S]*?\n```/g, 'Hasil tool MCP: [sudah dipakai]');
+  return c;
+}
+function buildApiMessages(systemContent) {
+  const raw = chatHistory.slice(-10).map((m) => ({ role: m.role, content: m.content }));
+  const lastUserIdx = raw.map((x) => x.role).lastIndexOf('user');
+  const msgs = raw.map((m, i) => {
+    if (m.role === 'user' && i !== lastUserIdx) return { role: m.role, content: dedupOldMessage(m.content) };
+    return m;
+  });
+  let total = estimateTokens(systemContent) + msgs.reduce((a, m) => a + estimateTokens(m.content), 0);
+  let compacted = false;
+  if (total > CONTEXT_COMPACT_THRESHOLD_TOKENS) {
+    for (let i = 0; i < Math.max(0, msgs.length - 4); i++) {
+      msgs[i].content = dedupOldMessage(msgs[i].content);
+    }
+    compacted = true;
+    total = estimateTokens(systemContent) + msgs.reduce((a, m) => a + estimateTokens(m.content), 0);
+    while (total > CONTEXT_COMPACT_THRESHOLD_TOKENS && msgs.length > 6) {
+      msgs.shift();
+      total = estimateTokens(systemContent) + msgs.reduce((a, m) => a + estimateTokens(m.content), 0);
+    }
+    logOutput('AI: compaction ringan — konteks dipangkas ke ~' + total.toLocaleString('id-ID') + ' token (riwayat lama dibuang/diringkas).');
+  }
+  return { messages: [{ role: 'system', content: systemContent }, ...msgs], compacted, historyTokens: msgs.reduce((a, m) => a + estimateTokens(m.content), 0) };
+}
+// (7) Bar pemakaian token di panel AI (ala /context Claude Code):
+// estimasi chars ÷ 4 + rincian per komponen, supaya user MELIHAT ke
+// mana token pergi — bukan menebak.
+function updateTokenBar(parts) {
+  const el = $('ai-token-bar'); if (!el) return;
+  const total = parts.reduce((a, p) => a + (p.tokens || 0), 0);
+  el.textContent = 'Konteks terkirim: ~' + total.toLocaleString('id-ID') + ' token (' + parts.map((p) => p.label + ' ' + (p.tokens || 0).toLocaleString('id-ID')).join(' · ') + ')';
+  el.title = 'Estimasi pemakaian token (karakter ÷ 4) untuk prompt terakhir. File aktif dipotong pada 20.000 karakter; riwayat lama di-dedup.';
 }
 async function sendAi() {
   if (aiBusy) return;
@@ -3428,8 +3871,23 @@ async function sendAi() {
     } catch (e) { /* path @ tidak ketemu — abaikan, AI tetap jawab */ }
   }
   const t = activeTab();
+  // v2.8.1 hemat token (studi opencode §6.3 no.1): file aktif dipotong
+  // pada 20.000 karakter (~5.000 token) — sisanya hanya dibaca bila
+  // model meminta lewat [READ: ... offset/limit] atau [GREP: ...].
+  // Dulu file dikirim UTUH tanpa potong (file 100 KB = ~25 ribu token
+  // sekali kirim, lalu diulang di riwayat). Pemotongan diberi tahu
+  // eksplisit ke model DAN dicatat di Output.
+  let activeFileSentChars = 0;
   if ($('ai-include-file').checked && t && editor && !t.preview) {
-    full = 'File aktif: ' + t.name + ' (' + t.language + ')\n```' + t.language + '\n' + editor.getModel().getValue() + '\n```\n\nPertanyaan: ' + full;
+    const content = editor.getModel().getValue();
+    let shown = content, truncNote = '';
+    if (content.length > ACTIVE_FILE_MAX_CHARS) {
+      shown = content.slice(0, ACTIVE_FILE_MAX_CHARS);
+      truncNote = '\n[File dipotong: menampilkan ' + ACTIVE_FILE_MAX_CHARS.toLocaleString('id-ID') + ' karakter pertama dari ' + content.length.toLocaleString('id-ID') + ' karakter. Minta bagian lain lewat [READ: ' + t.name + ' offset=... limit=...] atau [GREP: pola].]';
+      logOutput('AI: file aktif ' + t.name + ' dipotong (' + content.length + ' → ' + ACTIVE_FILE_MAX_CHARS + ' karakter) untuk hemat token.');
+    }
+    activeFileSentChars = shown.length;
+    full = 'File aktif: ' + t.name + ' (' + t.language + ')\n```' + t.language + '\n' + shown + truncNote + '\n```\n\nPertanyaan: ' + full;
   }
   aiAttachments = []; renderAttachments();
   chatHistory.push({ role: 'user', content: full }); trimChatHistory();
@@ -3449,9 +3907,30 @@ async function sendAi() {
       try { treeText = (await buildFolderTree(rootFolder)).text; }
       catch (e) { treeText = ''; logOutput('AI Agent: gagal bangun struktur folder — ' + e); }
     }
-    const apiMessages = [{ role: 'system', content: buildAgentSystemPrompt(treeText, agentOn) }, ...chatHistory.slice(-10)];
+    const systemContent = buildAgentSystemPrompt(treeText, agentOn);
+    // v2.8.1 hemat token: riwayat di-dedup + compaction ringan (lihat
+    // buildApiMessages) — pesan lama tidak lagi membawa salinan utuh
+    // file yang sama berkali-kali.
+    const built = buildApiMessages(systemContent);
+    const apiMessages = built.messages;
+    const readPart = { label: 'READ', tokens: 0 };
+    const tokenParts = [
+      { label: 'system', tokens: estimateTokens(systemContent) },
+      { label: 'tree', tokens: estimateTokens(treeText) },
+      { label: 'file aktif', tokens: Math.ceil(activeFileSentChars / 4) },
+      { label: 'riwayat', tokens: built.historyTokens },
+      readPart,
+    ];
+    updateTokenBar(tokenParts);
     let answer = '';
     let rounds = 0, totalReadBytes = 0;
+    // v2.8.1: kunci blok edit yang sudah diterapkan di pengiriman ini
+    // (supaya tidak diterapkan dua kali) + hitungan edit yang berhasil.
+    const appliedEditKeys = new Set();
+    let editsAppliedCount = 0;
+    // File yang sudah dibaca AI di pengiriman ini (untuk peringatan
+    // edit-tanpa-baca — studi opencode §5 prioritas 2).
+    const filesReadThisRun = new Set();
     while (true) {
       setThinkingLabel('Berpikir');
       answer = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: apiMessages });
@@ -3460,34 +3939,81 @@ async function sendAi() {
       const reads = parseReadBlocks(answer);
       const runs = parseRunBlocks(answer);
       const mcps = parseMcpBlocks(answer);
-      if (!reads.length && !runs.length && !mcps.length) break;
+      const edits = parseEditBlocks(answer);
+      const rewrites = parseRewriteBlocks(answer);
+      const greps = parseGrepBlocks(answer);
+      const globs = parseGlobBlocks(answer);
+      if (!reads.length && !runs.length && !mcps.length && !edits.length && !rewrites.length && !greps.length && !globs.length) break;
       rounds++;
       if (rounds > AGENT_MAX_ROUNDS) { logOutput('AI Agent: batas ' + AGENT_MAX_ROUNDS + ' ronde agent tercapai.'); break; }
       // Baca file yang diminta (maks 5 per ronde), kirim isinya kembali.
+      // v2.8.1: dukung chunk offset/limit (dengan nomor baris) — jangan
+      // kirim file utuh bila AI hanya butuh sebagian.
       const fileMsgs = [];
       let n = 0;
       for (const rel of reads) {
         if (n >= AGENT_READ_MAX_FILES_PER_ROUND) break;
         n++;
-        const abs = resolveAgentPath(rel);
+        const abs = resolveAgentPath(rel.path);
         if (!abs) {
-          fileMsgs.push('File "' + rel + '" tidak bisa dibaca: ' + (rootFolder ? 'path harus relatif terhadap folder project (tanpa .. dan tanpa path absolut).' : 'tidak ada folder project yang dibuka.'));
+          fileMsgs.push('File "' + rel.path + '" tidak bisa dibaca: ' + (rootFolder ? 'path harus relatif terhadap folder project (tanpa .. dan tanpa path absolut).' : 'tidak ada folder project yang dibuka.'));
           continue;
         }
-        setThinkingLabel('Membaca ' + rel + '...');
-        logOutput('AI Agent: membaca ' + rel);
+        setThinkingLabel('Membaca ' + rel.path + '...');
+        logOutput('AI Agent: membaca ' + rel.path + ((rel.offset || rel.limit) ? ' (baris ' + (rel.offset + 1) + (rel.limit ? '–' + (rel.offset + rel.limit) : '+') + ')' : ''));
         try {
-          const content = await invoke('read_text_file', { path: abs });
-          if (totalReadBytes + content.length > AGENT_TOTAL_READ_BUDGET) {
-            fileMsgs.push('File "' + rel + '" tidak dibaca: batas total konteks file (' + Math.round(AGENT_TOTAL_READ_BUDGET / 1000) + ' KB) sudah tercapai.');
+          // v2.8.1: utamakan isi tab yang sedang terbuka (termasuk
+          // perubahan yang belum disimpan) daripada isi di disk.
+          const openTb = findTabForPath(abs);
+          const content = openTb
+            ? ((openTb.id === activeTabId && editor && editor.getModel) ? editor.getModel().getValue() : (openTb.draft != null ? openTb.draft : openTb.content))
+            : await invoke('read_text_file', { path: abs });
+          filesReadThisRun.add(rel.path);
+          const allLines = content.split('\n');
+          let shown, label;
+          if (rel.offset > 0 || rel.limit > 0) {
+            const start = Math.min(rel.offset || 0, allLines.length);
+            const end = rel.limit > 0 ? Math.min(allLines.length, start + Math.min(rel.limit, 2000)) : Math.min(allLines.length, start + 200);
+            shown = allLines.slice(start, end).map((l, i) => (start + i + 1) + '| ' + l).join('\n');
+            label = 'Isi file ' + rel.path + ' (baris ' + (start + 1) + '–' + end + ' dari ' + allLines.length + ')';
+          } else {
+            shown = content.length > AGENT_READ_MAX_BYTES ? content.slice(0, AGENT_READ_MAX_BYTES) + '\n... [dipotong, file lebih dari ' + Math.round(AGENT_READ_MAX_BYTES / 1000) + ' KB]' : content;
+            label = 'Isi file ' + rel.path;
+          }
+          if (totalReadBytes + shown.length > AGENT_TOTAL_READ_BUDGET) {
+            fileMsgs.push('File "' + rel.path + '" tidak dibaca: batas total konteks file (' + Math.round(AGENT_TOTAL_READ_BUDGET / 1000) + ' KB) sudah tercapai.');
             continue;
           }
-          totalReadBytes += content.length;
-          const shown = content.length > AGENT_READ_MAX_BYTES ? content.slice(0, AGENT_READ_MAX_BYTES) + '\n... [dipotong, file lebih dari ' + Math.round(AGENT_READ_MAX_BYTES / 1000) + ' KB]' : content;
-          fileMsgs.push('Isi file ' + rel + ':\n```\n' + shown + '\n```');
+          totalReadBytes += shown.length;
+          fileMsgs.push(label + ':\n```\n' + shown + '\n```');
         } catch (e) {
-          fileMsgs.push('File "' + rel + '" tidak bisa dibaca: ' + e);
+          fileMsgs.push('File "' + rel.path + '" tidak bisa dibaca: ' + e);
         }
+      }
+      // v2.8.1: [GREP:] / [GLOB:] — cari dulu, baca belakangan.
+      const grepMsgs = [];
+      for (const g of greps) {
+        setThinkingLabel('Mencari: ' + g.pattern + '...');
+        logOutput('AI Agent: grep "' + g.pattern + '"' + (g.scope ? ' di ' + g.scope : ''));
+        try {
+          const r = await grepProject(g.pattern, g.scope);
+          if (r.error) grepMsgs.push('GREP "' + g.pattern + '" gagal: ' + r.error);
+          else if (!r.matches.length) grepMsgs.push('GREP "' + g.pattern + '": tidak ada yang cocok (memindai ' + r.scanned + ' file).');
+          else {
+            const rootNorm = normPath(rootFolder) + '/';
+            const lines = r.matches.map((m) => normPath(m.path).replace(rootNorm, '') + ':' + m.line + ': ' + m.preview);
+            grepMsgs.push('GREP "' + g.pattern + '" (' + r.matches.length + ' cocok' + (r.truncated ? ', dipotong maks ' + GREP_MAX_RESULTS : '') + '):\n' + lines.join('\n'));
+          }
+        } catch (e) { grepMsgs.push('GREP "' + g.pattern + '" gagal: ' + e); }
+      }
+      const globMsgs = [];
+      for (const p of globs) {
+        setThinkingLabel('Mencari file: ' + p + '...');
+        logOutput('AI Agent: glob "' + p + '"');
+        try {
+          const found = await globProject(p);
+          globMsgs.push(found.length ? 'GLOB "' + p + '":\n' + found.join('\n') : 'GLOB "' + p + '": tidak ada file yang cocok.');
+        } catch (e) { globMsgs.push('GLOB "' + p + '" gagal: ' + e); }
       }
       // v2.7: [RUN: ...] — setiap perintah dikonfirmasi dulu, kecuali
       // perintah baca saja (autoAllowReadOnly ON, default ON).
@@ -3545,22 +4071,113 @@ async function sendAi() {
       if (gen !== aiGen) return;
       const followParts = [];
       if (fileMsgs.length) followParts.push(fileMsgs.join('\n\n'));
+      if (grepMsgs.length) followParts.push(grepMsgs.join('\n\n'));
+      if (globMsgs.length) followParts.push(globMsgs.join('\n\n'));
       if (runMsgs.length) followParts.push('Hasil perintah terminal:\n' + runMsgs.join('\n\n'));
       if (mcpMsgs.length) followParts.push('Hasil tool MCP:\n' + mcpMsgs.join('\n\n'));
+      // v2.8.1: [EDIT:]/[REWRITE:] — terapkan perubahan ke file, lalu
+      // beri tahu AI hasilnya supaya ia bisa memperbaiki kalau gagal.
+      // Edit TIDAK menunggu tombol Apply; auto-apply ON = langsung tulis.
+      if ((edits.length || rewrites.length) && settings.autoApplyAi !== false) {
+        setThinkingLabel('Menerapkan perubahan ke file...');
+        const editRes = await applyAgentEdits(answer, appliedEditKeys, filesReadThisRun);
+        editsAppliedCount += editRes.applied.length;
+        const editMsgs = [];
+        editRes.applied.forEach((a) => editMsgs.push('Perubahan ke ' + a.path + ' BERHASIL diterapkan (+' + a.added + '/−' + a.removed + ' baris).'));
+        editRes.failed.forEach((f) => editMsgs.push('Perubahan ke ' + f.path + ' GAGAL: ' + f.reason + ' — perbaiki format editmu dan kirim ulang blok [EDIT:]/[REWRITE:] yang benar, jangan menyuruh user memperbaiki manual.'));
+        if (editMsgs.length) followParts.push('Hasil penerapan perubahan:\n' + editMsgs.join('\n'));
+      } else if (edits.length || rewrites.length) {
+        followParts.push('Catatan: Auto-apply sedang OFF — perubahan TIDAK diterapkan otomatis. User akan menerapkannya sendiri lewat tombol Apply.');
+      }
       apiMessages.push({ role: 'assistant', content: answer }, { role: 'user', content: followParts.join('\n\n') });
     }
-    // Blok [READ: ...] / [RUN: ...] adalah protokol internal — jangan tampilkan ke user.
+    // Blok [READ: ...] / [RUN: ...] / [EDIT: ...] / [REWRITE: ...] adalah
+    // protokol internal — jangan tampilkan ke user.
     const finalAnswer = stripAgentBlocks(answer) || 'AI tidak memberikan jawaban.';
     if (gen !== aiGen) return;
     hideThinking();
     chatHistory.push({ role: 'assistant', content: finalAnswer }); trimChatHistory();
     lastAiAnswer = finalAnswer;
-    // v2.8: Auto-apply — perubahan kode langsung ditulis ke file target
+    // v2.8.1: Auto-apply — perubahan kode langsung ditulis ke file target
     // tanpa klik Apply (default ON; matikan di panel AI / Settings).
-    if (settings.autoApplyAi !== false) {
-      try { await tryAutoApplyAi(finalAnswer, qRaw); }
-      catch (e) { logOutput('AI Auto-apply gagal: ' + e); }
+    // Kalau agent mode OFF, loop di atas tidak memproses blok edit, jadi
+    // terapkan di sini dari jawaban final (sekali saja, via appliedEditKeys).
+    if (settings.autoApplyAi !== false && AUTO_APPLY_INTENT.test(qRaw)) {
+      try {
+        // PENTING: kirim jawaban MENTAH (blok [EDIT:] masih ada) —
+        // tryAutoApplyAi yang mem-parsing bloknya. finalAnswer SUDAH
+        // di-strip (blok edit ikut terhapus), jadi jangan pakai itu.
+        const res = await tryAutoApplyAi(answer, qRaw, appliedEditKeys, filesReadThisRun);
+        if (res && res.applied) editsAppliedCount += 1;
+        if (editsAppliedCount === 0) {
+          // AI menjawab tanpa format edit (mis. hanya instruksi manual
+          // "ganti X di main()") — JANGAN diam. Satu ronde perbaikan:
+          // minta AI mengulang perubahannya dalam format edit.
+          setThinkingLabel('Meminta AI mengirim format edit...');
+          logOutput('AI Auto-apply: jawaban tanpa format edit — meminta AI mengulang dalam format [EDIT:]/[REWRITE:].');
+          apiMessages.push(
+            { role: 'assistant', content: answer },
+            { role: 'user', content: 'Kamu menjawab tanpa format edit, jadi TIDAK ADA perubahan yang diterapkan ke file. Ulangi perubahanmu sekarang memakai blok [EDIT: nama-file] + ```search / ```replace untuk perubahan lokal, atau [REWRITE: nama-file] + seluruh isi file baru kalau perubahannya menyentuh seluruh file. Jangan menulis instruksi manual dan jangan menempel blok kode biasa.' }
+          );
+          const repair = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: apiMessages });
+          if (gen !== aiGen) return;
+          // PENTING: kirim jawaban MENTAH (blok [EDIT:] masih ada) —
+          // tryAutoApplyAi yang mem-parsing bloknya.
+          const repairRes = await tryAutoApplyAi(repair, qRaw, appliedEditKeys, filesReadThisRun);
+          if (repairRes && repairRes.applied !== false && lastAutoApply) {
+            editsAppliedCount += 1;
+            const repairedFinal = stripAgentBlocks(repair);
+            if (repairedFinal) {
+              chatHistory.push({ role: 'assistant', content: repairedFinal }); trimChatHistory();
+              lastAiAnswer = repairedFinal;
+            }
+          } else {
+            await addChatMsg('ai', 'Auto-apply tidak bisa diterapkan: AI tidak mengirim perubahan dalam format edit yang bisa diterapkan ke file. Coba prompt ulang dengan menyebut file/fungsi yang mau diubah (mis. "perbaiki fungsi print_trials di pro_trials.py"), atau matikan Auto-apply dan pakai tombol Apply.', true);
+            logOutput('AI Auto-apply: gagal — AI tidak mengirim format edit setelah 1 ronde perbaikan.');
+          }
+        }
+        // v2.8.1: verifikasi sesudah edit terjemahan — kalau prompt minta
+        // terjemahkan ke Indonesia dan masih ada karakter Cina tersisa,
+        // minta AI menyelesaikan (1 ronde), jangan diam.
+        if (editsAppliedCount > 0 && /terjemah|bahasa indonesia|translate/i.test(qRaw)) {
+          const leftovers = [];
+          for (const b of (lastAutoApplyBatch || [])) {
+            const cur = findTabForPath(b.path);
+            const content = cur ? ((cur.id === activeTabId && editor && editor.getModel) ? editor.getModel().getValue() : (cur.draft != null ? cur.draft : cur.content)) : null;
+            if (content != null) {
+              const n = countCjk(content);
+              if (n > 0) leftovers.push({ path: b.path, count: n });
+            }
+          }
+          if (leftovers.length) {
+            const desc = leftovers.map((l) => l.path + ' (' + l.count + ' karakter Cina tersisa)').join(', ');
+            logOutput('AI Auto-apply: verifikasi — masih ada karakter Cina tersisa: ' + desc + '. Meminta AI menyelesaikan.');
+            apiMessages.push(
+              { role: 'assistant', content: answer },
+              { role: 'user', content: 'Setelah editmu, masih ada karakter Cina tersisa di: ' + desc + '. Selesaikan terjemahannya ke Bahasa Indonesia — kirim blok [EDIT: ...] atau [REWRITE: ...] lagi untuk bagian yang masih berbahasa Cina. Jangan biarkan satu pun karakter Cina tersisa di komentar/docstring.' }
+            );
+            const fix = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: apiMessages });
+            if (gen !== aiGen) return;
+            await tryAutoApplyAi(fix, qRaw, appliedEditKeys, filesReadThisRun);
+            const still = [];
+            for (const b of (lastAutoApplyBatch || [])) {
+              const cur = findTabForPath(b.path);
+              const content = cur ? ((cur.id === activeTabId && editor && editor.getModel) ? editor.getModel().getValue() : (cur.draft != null ? cur.draft : cur.content)) : null;
+              if (content != null && countCjk(content) > 0) still.push(b.path + ' (' + countCjk(content) + ')');
+            }
+            if (still.length) {
+              await addChatMsg('ai', 'Perhatian: setelah 1 ronde perbaikan, masih ada karakter Cina tersisa di ' + still.join(', ') + '. Cek file-nya dan prompt lagi bagian mana yang masih Cina.', true);
+              logOutput('AI Auto-apply: verifikasi gagal — masih ada karakter Cina di ' + still.join(', '));
+            } else {
+              logOutput('AI Auto-apply: verifikasi lolos — tidak ada lagi karakter Cina tersisa.');
+            }
+          }
+        }
+      } catch (e) { logOutput('AI Auto-apply gagal: ' + e); }
     }
+    // v2.8.1: perbarui bar token dengan total READ sesungguhnya.
+    readPart.tokens = Math.ceil(totalReadBytes / 4);
+    updateTokenBar(tokenParts);
     await typeAiAnswer(finalAnswer);
     logOutput('AI: jawaban diterima (' + finalAnswer.length + ' karakter, model ' + modelName(settings.model) + (rounds ? ', ' + rounds + ' ronde agent' : '') + ')');
     saveCurrentChat();
@@ -3906,6 +4523,29 @@ async function updateMentionPopup() {
 // Tombol Apply membuka modal diff (Monaco diff editor): merah = sebelum,
 // hijau = sesudah. Accept menerapkan ke editor, Reject membatalkan.
 // Fallback kalau diff editor gagal: daftar baris dari computeLineDiff.
+// Hitung hasil edit (in-memory, tanpa menulis disk) dari blok
+// [EDIT:]/[REWRITE:] — dipakai modal Apply (mode auto-apply OFF).
+// Hanya blok yang path-nya cocok dengan file aktif yang dipakai;
+// blok untuk file lain diabaikan (auto-apply yang menanganinya).
+function computeEditedText(original, answer, activeName) {
+  const edits = parseEditBlocks(answer);
+  const rewrites = parseRewriteBlocks(answer);
+  let text = original, applied = 0;
+  const failed = [];
+  const sameFile = (p) => !activeName || (p || '').split(/[\\/]/).pop() === activeName;
+  for (const rw of rewrites) {
+    if (!sameFile(rw.path)) { failed.push(rw.path + ': untuk file lain, bukan file aktif'); continue; }
+    text = (rw.code || '').replace(/^\n+/, '').replace(/\s+$/, '') + '\n';
+    applied++;
+  }
+  for (const ed of edits) {
+    if (!sameFile(ed.path)) { failed.push(ed.path + ': untuk file lain, bukan file aktif'); continue; }
+    const r = applySearchReplace(text, ed.search, ed.replace);
+    if (r.ok) { text = r.modified; applied++; }
+    else failed.push(ed.path + ': ' + r.reason);
+  }
+  return { modified: text, applied, failed };
+}
 function openAiDiffModal() {
   const tb = activeTab();
   if (!lastAiAnswer) return;
@@ -3919,11 +4559,21 @@ function openAiDiffModal() {
   $('ai-diff-filename').textContent = tb.name;
   aiDiffState = { tab: tb, blocks, original: '', modified: '' };
   const renderDiff = () => {
-    const code = blocks[parseInt(sel.value, 10) || 0].code;
     const original = editor.getModel().getValue();
-    const pos = editor.getPosition();
-    const offset = editor.getModel().getOffsetAt(pos);
-    const modified = original.slice(0, offset) + code + original.slice(offset);
+    // v2.8.1: kalau jawaban mengandung blok [EDIT:]/[REWRITE:] untuk
+    // file aktif, preview diff-nya adalah hasil edit itu — BUKAN blok
+    // kode yang disisipkan di posisi kursor (pola lama yang salah).
+    const editComputed = computeEditedText(original, lastAiAnswer, tb.name);
+    let modified;
+    if (editComputed.applied > 0) {
+      modified = editComputed.modified;
+      if (editComputed.failed.length) logOutput('AI Apply: ' + editComputed.failed.length + ' edit dilewati — ' + editComputed.failed.join('; '));
+    } else {
+      const code = blocks[parseInt(sel.value, 10) || 0].code;
+      const pos = editor.getPosition();
+      const offset = editor.getModel().getOffsetAt(pos);
+      modified = original.slice(0, offset) + code + original.slice(offset);
+    }
     aiDiffState.modified = modified; aiDiffState.original = original;
     const box = $('ai-diff-editor');
     if (window.monaco && monacoReady) {
@@ -4853,7 +5503,7 @@ document.addEventListener('keydown', (e) => {
 // v2.6.1 (BUG 1): seluruh init dibungkus try/catch — kalau ada yang
 // throw saat startup, tampilkan overlay error (bukan layar putih diam).
 // Flag __LUMINA_BOOTED__ dimatikan oleh boot-watchdog di index.html.
-const APP_VERSION = '2.8.12.2026';
+const APP_VERSION = '2.8.1.12.2026';
 try {
 document.documentElement.dataset.theme = settings.theme;
 $('welcome-version').textContent = APP_VERSION;
@@ -4960,6 +5610,9 @@ window.__lcTest = {
   get mcpStatus() { return mcpStatus; },
   setTestMcpServers(list) { settings.mcpServers = list; saveSettings(); },
   tryAutoApplyAi, undoAutoApply, showAutoApplyDiff, isPathInProject, setAutoApply,
+  parseEditBlocks, parseRewriteBlocks, stripEditBlocks, applyAgentEdits, applySearchReplace, countCjk, computeEditedText, addCodeCopyButtons,
+  parseGrepBlocks, parseGlobBlocks, stripGrepBlocks, stripGlobBlocks, globMatch, grepProject, globProject, estimateTokens, buildApiMessages, dedupOldMessage, isIncompleteRewrite,
+  get lastAutoApplyBatch() { return lastAutoApplyBatch; },
   get lastAutoApply() { return lastAutoApply; },
   get chatHistory() { return chatHistory; },
   // v2.7.1: export untuk tes Drag & Drop OS + Discord RPC.

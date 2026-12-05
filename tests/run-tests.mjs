@@ -184,7 +184,7 @@ async function test(name, fn) {
   catch (e) { console.error('  FAIL ' + name + '\n      ' + e.message); process.exitCode = 1; }
 }
 
-console.log('LuminaCode v2.8 — tes jsdom');
+console.log('LuminaCode v2.8.1 — tes jsdom');
 
 // 1) Markdown jawaban AI ke-render dengan marked asli
 await test('Markdown AI: **tebal** dan `kode` ke-render (marked asli)', async () => {
@@ -858,8 +858,10 @@ await test('v2.8 MCP: server gagal connect -> status error di Settings, bukan cr
   T.renderMcpList();
 });
 
-// 46) Auto-apply ON: tulis file + dekorasi hijau + Urungkan
-await test('v2.8 Auto-apply ON: perubahan AI langsung tertulis + dekorasi hijau + Urungkan mengembalikan', async () => {
+// 46) Auto-apply ON (v2.8.1): blok [EDIT:] SEARCH/REPLACE mengganti
+//     potongan kode persis — BUKAN menempel di kursor/atas file.
+await test('v2.8.1 Auto-apply ON: [EDIT:] SEARCH/REPLACE mengganti kode lama persis + dekorasi hijau + Urungkan mengembalikan', async () => {
+  delete writes['/tmp/app.py'];
   T.setAutoApply(true);
   T.setTestRootFolder('/tmp');
   T.settings.baseUrl = 'https://9router.test/v1';
@@ -868,11 +870,12 @@ await test('v2.8 Auto-apply ON: perubahan AI langsung tertulis + dekorasi hijau 
   document.getElementById('ai-agent-mode').checked = true;
   document.getElementById('ai-input').value = 'perbaiki fungsi ini';
   aiChatScript = [
-    'Ini perbaikannya:\n```python\ndef hello():\n    print("halo")\n```\nSudah diperbaiki.',
+    'Ini perbaikannya:\n[EDIT: app.py]\n```search\nprint(1)\n```\n```replace\ndef hello():\n    print("halo")\n```\n',
+    'Sudah diperbaiki.',
   ];
   await T.sendAi();
   await tick(100);
-  assert.ok((writes['/tmp/app.py'] || '').includes('def hello'), 'auto-apply tidak menulis ke file: ' + JSON.stringify(writes['/tmp/app.py']));
+  assert.strictEqual(writes['/tmp/app.py'], 'def hello():\n    print("halo")\n', 'EDIT tidak mengganti isi file persis: ' + JSON.stringify(writes['/tmp/app.py']));
   const bar = document.getElementById('ai-autoapply-bar');
   assert.ok(!bar.classList.contains('hidden'), 'bar auto-apply tidak tampil');
   assert.ok(bar.textContent.includes('app.py'), 'bar tidak menyebut file: ' + bar.textContent);
@@ -888,20 +891,380 @@ await test('v2.8 Auto-apply ON: perubahan AI langsung tertulis + dekorasi hijau 
 });
 
 // 47) Auto-apply OFF: menunggu Apply, file tidak ditulis
-await test('v2.8 Auto-apply OFF: perubahan menunggu Apply (tidak ditulis), tombol Apply aktif', async () => {
+await test('v2.8.1 Auto-apply OFF: perubahan menunggu Apply (tidak ditulis), tombol Apply aktif', async () => {
+  delete writes['/tmp/app2.py'];
   T.setAutoApply(false);
   T.setTestRootFolder('/tmp');
   T.settings.baseUrl = 'https://9router.test/v1';
   T.settings.model = 'cx/gpt-6-sol';
   T.openTestTab('app2.py', 'x = 1\n');
+  document.getElementById('ai-agent-mode').checked = true;
   document.getElementById('ai-input').value = 'perbaiki ini';
-  aiChatScript = ['Ganti nilainya:\n```python\nx = 2\n```\n'];
+  aiChatScript = [
+    '[EDIT: app2.py]\n```search\nx = 1\n```\n```replace\nx = 2\n```\n',
+    'Perubahan siap diterapkan lewat Apply.',
+  ];
   await T.sendAi();
   await tick(100);
   assert.strictEqual(writes['/tmp/app2.py'], undefined, 'file tertulis padahal auto-apply OFF');
   assert.strictEqual(document.getElementById('btn-ai-apply').disabled, false, 'tombol Apply tidak aktif saat auto-apply OFF');
   assert.ok(!T.lastAutoApply || T.lastAutoApply.path !== '/tmp/app2.py', 'auto-apply jalan padahal OFF');
   T.setAutoApply(true);
+  T.setTestRootFolder('');
+});
+
+// 48) REWRITE seluruh file (kasus nyata user): "ubah jadi bahasa
+//     Indonesia" di file berdocstring Cina — file DIGANTI seluruhnya,
+//     tidak ada karakter Cina tersisa, tidak ada tempelan di atas file.
+await test('v2.8.1 REWRITE: terjemahan seluruh file mengganti isi penuh, tanpa sisa Cina, tanpa tempelan di atas', async () => {
+  delete writes['/tmp/pro_trials.py'];
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('pro_trials.py', '# 环境自检\ndef cek():\n    print("你好")\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'ubah jadi bahasa Indonesia';
+  aiChatScript = [
+    '[READ: pro_trials.py]',
+    '[REWRITE: pro_trials.py]\n```python\n# Pemeriksaan lingkungan\ndef cek():\n    print("halo")\n```\nSudah diterjemahkan.',
+    'Selesai, seluruh file sudah Bahasa Indonesia.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  const out = writes['/tmp/pro_trials.py'] || '';
+  assert.ok(out.includes('Pemeriksaan lingkungan'), 'hasil rewrite tidak berisi terjemahan: ' + JSON.stringify(out));
+  assert.ok(!out.includes('环境自检') && !out.includes('你好'), 'isi Cina lama MASIH ada (rewrite gagal / malah ditempel): ' + JSON.stringify(out));
+  assert.strictEqual(T.countCjk(out), 0, 'masih ada karakter CJK tersisa: ' + JSON.stringify(out));
+  assert.ok(!out.startsWith('# Pemeriksaan lingkungan\n# 环境自检'), 'terjemahan ditempel di atas file lama!');
+  assert.ok(T.lastAutoApply, 'lastAutoApply kosong setelah REWRITE');
+  const ok = await T.undoAutoApply();
+  assert.ok(ok, 'undoAutoApply gagal setelah REWRITE');
+  assert.ok((writes['/tmp/pro_trials.py'] || '').includes('环境自检'), 'Urungkan tidak mengembalikan isi Cina asli');
+  T.setTestRootFolder('');
+});
+
+// 49) Jawaban AI hanya instruksi manual ("ganti X di main()") saat
+//     auto-apply ON — app TIDAK diam: minta AI mengulang format edit,
+//     lalu perubahan diterapkan di ronde perbaikan.
+await test('v2.8.1 Instruksi manual saja: app minta AI mengulang format edit, file berubah di ronde perbaikan', async () => {
+  delete writes['/tmp/app.py'];
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('app.py', 'x = 1\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'perbaiki ini';
+  aiChatScript = [
+    'Di main(), ganti definisi x jadi 2 dengan kode berikut:\n```python\nx = 2\n```',
+    '[EDIT: app.py]\n```search\nx = 1\n```\n```replace\nx = 2\n```\nSudah diperbaiki.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  assert.strictEqual(writes['/tmp/app.py'], 'x = 2\n', 'file tidak berubah setelah ronde perbaikan: ' + JSON.stringify(writes['/tmp/app.py']));
+  assert.ok(document.getElementById('output-log').textContent.includes('tanpa format edit'), 'ronde perbaikan tidak dicatat di Output');
+  T.setTestRootFolder('');
+});
+
+// 50) Ronde perbaikan juga gagal — user diberi tahu jelas, bukan diam.
+await test('v2.8.1 Instruksi manual + perbaikan gagal: user diberi tahu auto-apply tidak bisa diterapkan', async () => {
+  delete writes['/tmp/app.py'];
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('app.py', 'x = 1\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'perbaiki ini';
+  aiChatScript = [
+    'Ganti saja x jadi 2 di main().',
+    'Maaf, saya tidak bisa mengirim format edit.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  assert.strictEqual(writes['/tmp/app.py'], undefined, 'file tertulis padahal tidak ada format edit');
+  assert.ok(document.getElementById('chat-log').textContent.includes('tidak bisa diterapkan'), 'user tidak diberi tahu kegagalan auto-apply: ' + document.getElementById('chat-log').textContent.slice(-300));
+  T.setTestRootFolder('');
+});
+
+// 51) Panel AI rapi: blok kode dibungkus .code-block (tidak meluber),
+//     tombol Copy di header (bukan menumpuk kode), blok panjang collapse.
+await test('v2.8.1 Panel AI: blok kode dalam .code-block + Copy di header + blok >25 baris collapse', async () => {
+  const longCode = Array.from({ length: 30 }, (_, i) => 'baris_kode_' + (i + 1) + ' = ' + 'x'.repeat(60)).join('\n');
+  const md = 'Penjelasan singkat.\n\n```python\n' + longCode + '\n```\n\nSelesai.';
+  const html = await T.renderAiMarkdown(md);
+  const holder = document.createElement('div');
+  holder.innerHTML = html;
+  T.addCodeCopyButtons(holder);
+  const wrap = holder.querySelector('.code-block');
+  assert.ok(wrap, 'pre tidak dibungkus .code-block: ' + html.slice(0, 200));
+  const pre = wrap.querySelector('pre');
+  assert.ok(pre, 'pre hilang dari .code-block');
+  const btn = wrap.querySelector('.code-block-head .code-copy-btn');
+  assert.ok(btn && btn.textContent === 'Copy', 'tombol Copy tidak ada di header blok kode');
+  assert.ok(!pre.querySelector('.code-copy-btn'), 'tombol Copy masih menumpuk di dalam pre');
+  assert.ok(wrap.classList.contains('collapsed'), 'blok 30 baris tidak ter-collapse');
+  const tog = wrap.querySelector('.code-block-toggle');
+  assert.ok(tog && tog.textContent.includes('30 baris'), 'toggle collapse tidak ada/teks salah: ' + (tog ? tog.textContent : 'null'));
+  const css = fs.readFileSync(path.join(ROOT, 'src', 'styles.css'), 'utf8');
+  assert.ok(css.includes('.code-block pre') && css.includes('max-width: 100%'), 'CSS .code-block tanpa max-width: 100%');
+  // Blok pendek tidak di-collapse.
+  const short = await T.renderAiMarkdown('```python\nx = 1\ny = 2\n```');
+  const holder2 = document.createElement('div');
+  holder2.innerHTML = short;
+  T.addCodeCopyButtons(holder2);
+  assert.ok(holder2.querySelector('.code-block') && !holder2.querySelector('.code-block').classList.contains('collapsed'), 'blok pendek ikut ter-collapse');
+  assert.ok(!holder2.querySelector('.code-block-toggle'), 'blok pendek punya toggle collapse');
+});
+
+// 52) EDIT search tidak ditemukan — kegagalan dilaporkan ke AI, lalu
+//     perbaikan di ronde berikut berhasil.
+await test('v2.8.1 EDIT search tidak ditemukan: gagal dilaporkan, ronde perbaikan berhasil', async () => {
+  delete writes['/tmp/app.py'];
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('app.py', 'x = 1\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'perbaiki ini';
+  aiChatScript = [
+    '[EDIT: app.py]\n```search\nkode_yang_tidak_ada()\n```\n```replace\nx = 2\n```\n',
+    'Saya coba lagi dengan potongan yang benar.',
+    '[EDIT: app.py]\n```search\nx = 1\n```\n```replace\nx = 2\n```\nSudah diperbaiki.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  assert.strictEqual(writes['/tmp/app.py'], 'x = 2\n', 'file tidak berubah setelah perbaikan: ' + JSON.stringify(writes['/tmp/app.py']));
+  assert.ok(document.getElementById('output-log').textContent.includes('tidak ditemukan'), 'kegagalan search tidak dicatat di Output');
+  assert.ok(lastAiChatMessages.some((m) => m.content && m.content.includes('tidak ditemukan')), 'kegagalan tidak dikirim balik ke AI');
+  T.setTestRootFolder('');
+});
+
+// 53) Verifikasi terjemahan: REWRITE masih menyisakan Cina → app minta
+//     AI menyelesaikan (1 ronde), hasil akhir tanpa CJK.
+await test('v2.8.1 Verifikasi terjemahan: sisa Cina memicu ronde perbaikan, hasil akhir bersih', async () => {
+  delete writes['/tmp/pro_trials.py'];
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('pro_trials.py', '# 环境自检\ndef cek():\n    print("你好")\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'ubah jadi bahasa Indonesia';
+  aiChatScript = [
+    '[REWRITE: pro_trials.py]\n```python\n# Pemeriksaan lingkungan\n# 环境检查\ndef cek():\n    print("halo")\n```\n',
+    'Sudah diterjemahkan.',
+    '[EDIT: pro_trials.py]\n```search\n# 环境检查\n```\n```replace\n# Pemeriksaan lanjutan\n```\nSelesai.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  const out = writes['/tmp/pro_trials.py'] || '';
+  assert.strictEqual(T.countCjk(out), 0, 'masih ada CJK setelah ronde verifikasi: ' + JSON.stringify(out));
+  assert.ok(document.getElementById('output-log').textContent.includes('verifikasi lolos'), 'verifikasi lolos tidak dicatat di Output');
+  T.setTestRootFolder('');
+});
+
+// 54) Agent Mode OFF: jawaban tunggal dengan blok [EDIT:] tetap
+//     diterapkan sekali (jalur tryAutoApplyAi), tanpa loop agent.
+await test('v2.8.1 Agent OFF: [EDIT:] dari jawaban tunggal tetap diterapkan (tanpa loop)', async () => {
+  delete writes['/tmp/app.py'];
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('app.py', 'x = 1\n');
+  document.getElementById('ai-agent-mode').checked = false;
+  document.getElementById('ai-input').value = 'perbaiki ini';
+  aiChatScript = [
+    '[EDIT: app.py]\n```search\nx = 1\n```\n```replace\nx = 2\n```\nSudah diperbaiki.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  assert.strictEqual(writes['/tmp/app.py'], 'x = 2\n', 'EDIT tidak diterapkan saat Agent OFF: ' + JSON.stringify(writes['/tmp/app.py']));
+  document.getElementById('ai-agent-mode').checked = true;
+  T.setTestRootFolder('');
+});
+
+// 55) System prompt v2.8.1: melarang instruksi manual + menjelaskan
+//     format [EDIT:]/[REWRITE:] (bukan lagi "tombol Apply").
+await test('v2.8.1 System prompt: larang instruksi manual, wajibkan format [EDIT:]/[REWRITE:]', async () => {
+  T.setTestRootFolder('/tmp/test');
+  const sp = T.buildAgentSystemPrompt('README.md\nsrc/main.py', true);
+  assert.ok(sp.includes('[EDIT:'), 'system prompt tidak menjelaskan [EDIT:]');
+  assert.ok(sp.includes('[REWRITE:'), 'system prompt tidak menjelaskan [REWRITE:]');
+  assert.ok(/DILARANG.*instruksi manual/i.test(sp), 'system prompt tidak melarang instruksi manual');
+  assert.ok(!sp.includes('user menerapkan perubahan lewat tombol Apply'), 'system prompt masih berisi aturan Apply lama');
+  T.setTestRootFolder('');
+});
+
+// 56) Hemat token: file aktif >20.000 karakter dipotong + diberi tahu,
+//     bar token tampil dengan rincian.
+await test('v2.8.1 Hemat token: file aktif dipotong 20.000 karakter + bar token tampil', async () => {
+  delete writes['/tmp/big.py'];
+  T.setAutoApply(false);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  const big = Array.from({ length: 600 }, (_, i) => 'baris_ke_' + (i + 1) + ' = ' + 'x'.repeat(40)).join('\n') + '\n'; // ~33 ribu karakter, tiap baris unik
+  assert.ok(big.length > 20000, 'konten tes kurang besar: ' + big.length);
+  T.openTestTab('big.py', big);
+  document.getElementById('ai-agent-mode').checked = false;
+  document.getElementById('ai-input').value = 'jelaskan file ini';
+  aiChatScript = ['File ini berisi banyak baris x = 1.'];
+  await T.sendAi();
+  await tick(100);
+  const sent = [...lastAiChatMessages].reverse().find((m) => m.role === 'user');
+  assert.ok(sent && sent.content.includes('[File dipotong:'), 'pemberitahuan pemotongan tidak ada di pesan terkirim');
+  assert.ok(sent.content.includes('20.000 karakter pertama'), 'pemberitahuan tidak menyebut 20.000 karakter');
+  assert.ok(!sent.content.includes(big.slice(25000, 25100)), 'bagian file di luar batas ikut terkirim!');
+  assert.ok(document.getElementById('output-log').textContent.includes('dipotong'), 'pemotongan tidak dicatat di Output');
+  const bar = document.getElementById('ai-token-bar');
+  assert.ok(bar && bar.textContent.includes('Konteks terkirim:'), 'bar token tidak tampil: ' + (bar ? bar.textContent : 'null'));
+  assert.ok(bar.textContent.includes('file aktif'), 'bar token tanpa rincian file aktif: ' + bar.textContent);
+  assert.strictEqual(T.estimateTokens('abcd'), 1, 'estimateTokens salah');
+  assert.strictEqual(T.estimateTokens('abcdefgh'), 2, 'estimateTokens salah');
+  document.getElementById('ai-agent-mode').checked = true;
+  T.setAutoApply(true);
+  T.setTestRootFolder('');
+});
+
+// 57) [READ: offset/limit] mengembalikan chunk dengan nomor baris saja.
+await test('v2.8.1 READ chunk: offset/limit mengembalikan baris yang diminta + nomor baris', async () => {
+  T.setAutoApply(false);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('nums.py', Array.from({ length: 10 }, (_, i) => 'baris_' + (i + 1)).join('\n') + '\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'baca baris tengah file ini';
+  aiChatScript = [
+    '[READ: nums.py offset=3 limit=2]',
+    'Baris 4 dan 5 adalah baris_4 dan baris_5.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  const follow = lastAiChatMessages.find((m) => m.role === 'user' && m.content.includes('Isi file nums.py'));
+  assert.ok(follow, 'hasil READ chunk tidak dikirim balik ke AI');
+  assert.ok(follow.content.includes('4| baris_4') && follow.content.includes('5| baris_5'), 'chunk/nomor baris salah: ' + follow.content.slice(0, 300));
+  assert.ok(!follow.content.includes('baris_1') && !follow.content.includes('baris_10'), 'chunk malah berisi seluruh file!');
+  T.setAutoApply(true);
+  T.setTestRootFolder('');
+});
+
+// 58) [GREP:] menemukan pola + nomor baris tanpa membaca file utuh.
+await test('v2.8.1 GREP: pola ditemukan dengan path + nomor baris + cuplikan', async () => {
+  T.setAutoApply(false);
+  T.setTestRootFolder('/tmp/test');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('main.py', 'class ReconScanner:\n    pass\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'di mana ReconScanner didefinisikan?';
+  aiChatScript = [
+    '[GREP: ReconScanner]',
+    'ReconScanner ada di src/main.py baris 1.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  const follow = lastAiChatMessages.find((m) => m.role === 'user' && m.content.includes('GREP'));
+  assert.ok(follow, 'hasil GREP tidak dikirim balik ke AI');
+  assert.ok(follow.content.includes('main.py:1:'), 'hasil GREP tanpa path:baris: ' + follow.content.slice(0, 300));
+  assert.ok(follow.content.includes('ReconScanner'), 'cuplikan GREP hilang');
+  T.setAutoApply(true);
+  T.setTestRootFolder('');
+});
+
+// 59) [GLOB:] menemukan file dari pola path.
+await test('v2.8.1 GLOB: pola **/*.py mengembalikan file yang cocok', async () => {
+  T.setAutoApply(false);
+  T.setTestRootFolder('/tmp/test');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('main.py', 'x = 1\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'file python apa saja di project ini?';
+  aiChatScript = [
+    '[GLOB: **/*.py]',
+    'Ada src/main.py.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  const follow = lastAiChatMessages.find((m) => m.role === 'user' && m.content.includes('GLOB'));
+  assert.ok(follow && follow.content.includes('src/main.py'), 'hasil GLOB tidak berisi src/main.py: ' + (follow ? follow.content.slice(0, 200) : 'null'));
+  assert.ok(T.globMatch('**/*.py', 'src/main.py'), 'globMatch **/*.py gagal');
+  assert.ok(!T.globMatch('**/*.py', 'src/main.md'), 'globMatch salah cocok .md');
+  assert.ok(T.globMatch('src/*.py', 'src/main.py') && !T.globMatch('src/*.py', 'src/deep/main.py'), 'globMatch * lintas folder salah');
+  T.setAutoApply(true);
+  T.setTestRootFolder('');
+});
+
+// 60) Dedup riwayat: pesan user LAMA tidak membawa salinan utuh file lagi.
+await test('v2.8.1 Dedup riwayat: isi file aktif di pesan lama diganti penanda singkat', async () => {
+  T.setAutoApply(false);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('app.py', 'KODE_UNIK_DEDUP_12345 = True\n');
+  document.getElementById('ai-agent-mode').checked = false;
+  document.getElementById('ai-input').value = 'pertanyaan pertama';
+  aiChatScript = ['Jawaban pertama.'];
+  await T.sendAi();
+  await tick(100);
+  document.getElementById('ai-input').value = 'pertanyaan kedua';
+  aiChatScript = ['Jawaban kedua.'];
+  await T.sendAi();
+  await tick(100);
+  const history = lastAiChatMessages.filter((m) => m.role === 'user');
+  assert.ok(history.length >= 2, 'riwayat terkirim kurang dari 2 pesan user');
+  const oldMsg = history[0];
+  assert.ok(!oldMsg.content.includes('KODE_UNIK_DEDUP_12345'), 'pesan lama MASIH membawa isi file utuh!');
+  assert.ok(oldMsg.content.includes('[isi file'), 'penanda dedup tidak ada di pesan lama: ' + oldMsg.content.slice(0, 200));
+  const newest = history[history.length - 1];
+  assert.ok(newest.content.includes('KODE_UNIK_DEDUP_12345'), 'pesan terbaru malah kehilangan isi file!');
+  document.getElementById('ai-agent-mode').checked = true;
+  T.setAutoApply(true);
+  T.setTestRootFolder('');
+});
+
+// 61) REWRITE tidak lengkap (berisi "# ..." + lebih pendek) DITOLAK,
+//     lalu AI mengirim ulang yang lengkap dan diterapkan.
+await test('v2.8.1 REWRITE tidak lengkap: ditolak + AI kirim ulang lengkap → diterapkan', async () => {
+  delete writes['/tmp/app.py'];
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  const orig = '# baris satu\n# baris dua\n# baris tiga\n# baris empat\n# baris lima\nx = 1\n';
+  T.openTestTab('app.py', orig);
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'ubah semua komentar jadi bahasa Indonesia';
+  aiChatScript = [
+    '[REWRITE: app.py]\n```python\n# baris satu ID\n# ...\n```\n',
+    '[REWRITE: app.py]\n```python\n# baris satu ID\n# baris dua ID\n# baris tiga ID\n# baris empat ID\n# baris lima ID\nx = 1\n```\nSudah lengkap.',
+    'Selesai.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  const out = writes['/tmp/app.py'] || '';
+  assert.ok(out.includes('baris lima ID'), 'rewrite lengkap tidak diterapkan: ' + JSON.stringify(out));
+  assert.ok(!out.includes('# ...'), 'penanda potongan ikut tertulis ke file!');
+  assert.ok(document.getElementById('output-log').textContent.includes('tidak lengkap'), 'penolakan rewrite tidak lengkap tidak dicatat di Output');
+  assert.ok(lastAiChatMessages.some((m) => m.content && m.content.includes('tidak lengkap')), 'penolakan tidak dikirim balik ke AI');
+  T.setTestRootFolder('');
+});
+
+// 62) System prompt v2.8.1: menjelaskan GREP/GLOB/READ-chunk + larangan
+//     memotong REWRITE + jawaban final = ringkasan.
+await test('v2.8.1 System prompt: GREP/GLOB/chunk + anti-potong REWRITE + ringkasan final', async () => {
+  T.setTestRootFolder('/tmp/test');
+  const sp = T.buildAgentSystemPrompt('README.md\nsrc/main.py', true);
+  assert.ok(sp.includes('[GREP:'), 'system prompt tidak menjelaskan [GREP:]');
+  assert.ok(sp.includes('[GLOB:'), 'system prompt tidak menjelaskan [GLOB:]');
+  assert.ok(sp.includes('offset='), 'system prompt tidak menjelaskan READ chunk offset/limit');
+  assert.ok(sp.includes('DITOLAK') && sp.includes('lengkap'), 'system prompt tidak menegaskan penolakan REWRITE tidak lengkap');
+  assert.ok(sp.includes('RINGKASAN'), 'system prompt tidak memerintahkan jawaban final berupa ringkasan');
   T.setTestRootFolder('');
 });
 

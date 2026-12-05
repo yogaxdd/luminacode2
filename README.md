@@ -1,15 +1,15 @@
-# LuminaCode v2.8.12.2026
+# LuminaCode v2.8.1.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.8.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.8.12+2026` karena Cargo (semver) menolak
-`2.8.12.2026` (empat komponen) — build metadata `+2026` adalah cara
+**Versi tampil: `2.8.1.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.8.1+2026` karena Cargo (semver) menolak
+`2.8.1.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
-welcome page, About) yang tampil tetap `2.8.12.2026` persis seperti
+welcome page, About) yang tampil tetap `2.8.1.12.2026` persis seperti
 yang diminta.
 
 **Referensi tampilan: [vscode.dev](https://vscode.dev)** (VS Code for the
@@ -51,6 +51,15 @@ diff, empty state, Conversations, lampiran, Quick Open, **Agent Mode
 IntelliSense keyword, New File inline, F2 Rename, context menu Explorer,
 drag tab ke folder, Ctrl+Shift+`, Discord default, MCP, Auto-apply AI
 (ON/OFF + Urungkan)**.
+
+## Yang baru di v2.8.1.12.2026
+
+Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
+
+- **Auto-apply BENAR-BENAR jalan (hotfix v2.8)**: format edit `[EDIT:]` SEARCH/REPLACE + `[REWRITE:]` tulis ulang seluruh file — pola tempel-blok-di-kursor v2.8 DIHAPUS TOTAL. Kasus "ubah jadi bahasa Indonesia" di file berkomentar Cina kini mengganti SELURUH file (grep Cina = 0), bukan nempel terjemahan di atas. Jawaban AI tanpa format edit → app minta AI mengulang (1 ronde), kalau tetap gagal user diberi tahu jelas — tidak diam.
+- **Panel AI dirapikan**: blok kode dibungkus `.code-block` (tidak meluber keluar panel, scroll hanya di dalam blok), tombol Copy di header (tidak menumpuk kode), blok >25 baris ter-collapse; typewriter dioptimasi (requestAnimationFrame + scroll hanya saat di bawah).
+- **Hemat token (studi opencode)**: file aktif dipotong 20.000 karakter + pemberitahuan; `[READ: file offset=… limit=…]`, `[GREP: pola]`, `[GLOB: **/*.py]`; riwayat lama di-dedup (tidak kirim ulang file yang sama); compaction ringan >60 ribu token; bar "Konteks terkirim: ~N token" di panel AI; REWRITE tidak lengkap (`# ...` / sisa sama) DITOLAK.
+- **Mode Hemat Token (toggle) DITUNDA ke v2.9** — belum masuk v2.8.1 (lihat CHANGELOG).
 
 ## Yang baru di v2.8.12.2026
 
@@ -112,7 +121,7 @@ Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
 
 ## Instalasi (Windows 11)
 
-1. Download `LuminaCode-v2.8.12.2026-windows-portable.zip` dari
+1. Download `LuminaCode-v2.8.1.12.2026-windows-portable.zip` dari
    [Releases](../../releases) (atau dari artifact CI).
 2. Ekstrak, jalankan `LuminaCode.exe` — tanpa install, tanpa admin.
 3. Syarat: WebView2 (sudah bawaan Windows 11).

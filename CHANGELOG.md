@@ -1,5 +1,44 @@
 # Changelog LuminaCode
 
+## v2.8.1.12.2026 (2026-12-05) — hotfix Auto-apply + Hemat Token (studi opencode)
+
+Hotfix atas laporan Yoga: auto-apply v2.8 **tidak jalan** — AI menjawab dengan instruksi manual ("Di main(), ganti definisi...") dan perubahan ditempel di atas file (kasus nyata: prompt "ubah jadi bahasa Indonesia" di `pro_trials.py` berkomentar Cina malah menambah terjemahan di ATAS file, isi Cina di bawahnya tidak berubah). Panel AI juga amburadul (blok kode meluber, tombol Copy menumpuk). Versi ini mengimplementasikan spesifikasi hasil studi opencode CLI (`docs/opencode-agent-study.md`, checklist §8) + rekomendasi hemat token §6.3.
+
+### Penyebab auto-apply v2.8 gagal (dari pembacaan kode, bukan tebakan)
+1. **System prompt v2.8 menyuruh AI melakukan hal yang berlawanan dengan auto-apply**: butir (2) berbunyi "MENGUBAH file — JANGAN menulis file langsung. Tulis kode baru dalam blok kode biasa dan jelaskan perubahannya; user menerapkan perubahan lewat tombol Apply" — AI menuruti itu: menjawab instruksi manual + blok kode contoh, persis seperti screenshot user.
+2. **`tryAutoApplyAi` v2.8 hanya menyisipkan blok kode terbesar di posisi kursor** — tidak ada identitas target (file/baris mana), tidak ada semantik hapus. Menerjemahkan seluruh file = operasi ganti seluruh isi; menempel hanya bisa menambah. Hasilnya terjemahan menumpuk di atas, isi Cina tetap.
+3. **Tidak ada format edit, tidak ada verifikasi** — model bebas menjawab apa saja, app menebak-nebak, dan tidak ada yang memeriksa hasilnya (grep Cina → masih 10 baris).
+
+### Auto-apply v2.8.1 — edit adalah operasi file (studi §5 prioritas 1–3)
+- **Format edit tegas di system prompt**: AI **DILARANG** menjawab instruksi manual ("ganti X di main()", "ubah baris 12 jadi ...") dan DILARANG menyuruh user menyalin kode. Perubahan HANYA lewat:
+  - `[EDIT: file]` + ```` ```search ```` (potongan kode lama PERSIS, harus unik di file) + ```` ```replace ```` (kode baru) — untuk perubahan lokal (satu fungsi/baris).
+  - `[REWRITE: file]` + seluruh isi file baru (lengkap baris pertama–terakhir) — untuk perubahan yang menyentuh SELURUH file ("terjemahkan seluruh file", "ubah semua X jadi Y"). **Pola tempel-di-kursor v2.8 DIHAPUS TOTAL** dari semua jalur (auto-apply maupun modal Apply — modal kini memakai hasil EDIT/REWRITE untuk preview diff, bukan sisipan kursor).
+- **Loop agent menerapkan edit tiap ronde** (baca → edit → verifikasi, ala opencode): hasil penerapan (berhasil/gagal + alasan) dikirim balik ke AI; kalau gagal (search tidak ditemukan, path di luar project), AI memperbaiki formatnya dan mencoba lagi (maks ronde agent). **Jawaban AI tanpa format edit → 1 ronde perbaikan**: app meminta AI mengulang dalam format edit; kalau tetap gagal, user diberi tahu jelas di chat ("Auto-apply tidak bisa diterapkan...") — tidak pernah diam.
+- **REWRITE tidak lengkap DITOLAK** (studi §4.3): blok berisi penanda potongan (`# ...`, `...`, `[sisa sama]`, "rest unchanged") DAN lebih pendek dari file asli ditolak — model harus kirim ulang yang lengkap. Jangan pernah menebak sisa isi.
+- **Verifikasi sesudah edit**: untuk prompt terjemahan, app menghitung sisa karakter CJK di file hasil edit; kalau masih ada, 1 ronde perbaikan ke AI; kalau tetap tersisa, user diberi tahu jumlah + filenya. Ringkasan +n/−n baris dicatat di Output; setiap edit gagal dicatat di Output dengan alasannya.
+- **Diff hijau/merah + Urungkan tetap jalan** (dekorasi Monaco, bar "AI mengubah <file> — Urungkan / Lihat diff", snapshot File History dulu). Urungkan kini mengembalikan SEMUA file dalam satu batch edit (bukan hanya satu file). Peringatan di Output kalau AI mengedit file yang belum dibaca lewat `[READ:]` di pengiriman itu (kecuali file aktif — isinya sudah ada di konteks).
+- **READ kini mengutamakan isi tab yang terbuka** (termasuk perubahan belum disimpan), bukan isi di disk yang mungkin basi.
+
+### Panel AI dirapikan + optimisasi
+- **Blok kode tidak meluber**: tiap `<pre>` dibungkus `.code-block` (`max-width: 100%`, `box-sizing: border-box`) — scroll horizontal HANYA di dalam blok; tombol **Copy pindah ke header blok** (label bahasa + Copy, tidak menumpuk di atas kode); **blok >25 baris mulai ter-collapse** ("Lihat kode (N baris)") supaya jawaban panjang tetap bisa dibaca; prose wrap benar, padding konsisten.
+- **Typewriter dioptimasi** (sumber jank yang nyata dari kode): dulu tiap langkah `setTimeout` 16ms + paksa `scrollTop` + layout ulang; kini pacing berbasis waktu lewat `requestAnimationFrame` (~1,8 dtk) dan scroll hanya kalau user memang sudah di bawah. Tidak ada re-render Markdown berulang (render penuh tetap sekali di akhir, seperti sebelumnya).
+
+### Hemat token (studi opencode §6.3) — yang masuk v2.8.1
+- **File aktif dipotong 20.000 karakter (~5.000 token)** saat dikirim (dulu UTUH tanpa potong — file 100 KB = ~25 ribu token sekali kirim, lalu diulang di riwayat). Pemotongan diberi tahu eksplisit ke model ("[File dipotong: menampilkan 20.000 karakter pertama dari N...]") dan dicatat di Output.
+- **`[READ: file.py offset=120 limit=80]`** — baca sebagian file saja, dengan nomor baris (`123| isi baris`). **`[GREP: pola]`** (+ `in <folder>`, awalan `re:` = regex) — cari teks di project (path + nomor baris + cuplikan, maks 100 hasil, maks 200 file, skip binary). **`[GLOB: **/*.py]`** — cari file dari pola path (`**`, `*`, `?`). System prompt memerintahkan: GREP/GLOB dulu, READ chunk yang relevan, jangan minta file utuh bila hanya butuh satu bagian.
+- **Dedup riwayat**: pesan user LAMA tidak lagi membawa salinan utuh file aktif / hasil READ yang sama — diganti penanda singkat ("[isi file — lihat pesan terbaru]"); hanya pesan terbaru yang membawa isi penuh.
+- **Compaction ringan (tanpa LLM)**: kalau estimasi konteks >60.000 token, hasil READ/RUN lama dibuang (penanda), 4–6 pesan terakhir dipertahankan verbatim; kalau masih kebesaran, pesan tertua dibuang sampai tersisa 6. Dicatat di Output.
+- **Bar pemakaian token di panel AI** (ala `/context` Claude Code): "Konteks terkirim: ~12.400 token (system 2.500 · tree 1.200 · file aktif 2.500 · riwayat 6.700 · READ 2.000)" — estimasi chars ÷ 4, diperbarui tiap prompt (termasuk total READ sesungguhnya sesudah loop agent).
+- **Jawaban final = ringkasan perubahan** (file apa, apa yang berubah) — AI dilarang mengirim ulang seluruh isi file ke chat sesudah rewrite.
+
+### Yang TIDAK masuk v2.8.1 (jujur)
+- **Mode Hemat Token (toggle, §6.3 no.6) DITUNDA ke v2.9**: file aktif tidak dikirim otomatis sama sekali + tree 100 entri + READ 20 KB/file + riwayat 4 pesan. Alasan: butuh perubahan perilaku default yang lebih luas + pengujian; pemotongan 20 ribu karakter + dedup + compaction di atas sudah memangkas sumber boros terbesar tanpa mengubah default.
+- **Ringkasan percakapan via LLM (compaction ala opencode)**: belum — compaction v2.8.1 hanya buang hasil tool lama, tanpa ringkasan LLM. Menyusul bila 9router mendukung dan ada kebutuhan nyata.
+- **HTTP/SSE MCP**: tetap belum (sejak v2.8) — hanya stdio, direncanakan v2.9.
+
+### Tes
+- **62/62 tes jsdom lolos** (55 lama + 7 baru v2.8.1): SEARCH/REPLACE mengganti persis + Urungkan; REWRITE terjemahan penuh tanpa sisa Cina; instruksi manual → ronde perbaikan → diterapkan; perbaikan gagal → user diberi tahu; blok kode `.code-block` + Copy di header + collapse >25 baris; EDIT search tidak ditemukan → dilaporkan ke AI → perbaikan berhasil; verifikasi terjemahan (sisa Cina → ronde perbaikan → bersih); Agent OFF tetap menerapkan `[EDIT:]` jawaban tunggal; pemotongan file aktif 20.000 karakter + bar token; READ chunk offset/limit + nomor baris; GREP path:baris:cuplikan; GLOB `**/*.py`; dedup riwayat; REWRITE tidak lengkap ditolak + kirim ulang lengkap; system prompt (GREP/GLOB/chunk + anti-potong + ringkasan final).
+
 ## v2.8.12.2026 (2026-12-05)
 
 Discord RPC jalan dengan Client ID bawaan + **Auto-apply perubahan AI** (tanpa klik Apply) + Explorer ala VS Code (F2 Rename, New File/Folder inline, context menu lengkap, drag tab ke folder) + IntelliSense yang akhirnya muncul + Ctrl+Shift+` diperbaiki + dukungan MCP stdio.
