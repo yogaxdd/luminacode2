@@ -5,14 +5,47 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LuminaCode</title>
 <link rel="stylesheet" href="styles.css">
+<!-- Boot watchdog (v2.6.1, BUG 1): kalau main.js gagal total, jangan
+     tampilkan layar putih diam-diam — tampilkan overlay error. Timer
+     5 detik + window.onerror, keduanya hanya aktif SEBELUM boot selesai
+     (flag __LUMINA_BOOTED__ di-set di akhir init main.js). -->
+<script>
+window.__LUMINA_BOOT_ERROR__ = function (msg) {
+  if (window.__LUMINA_BOOTED__) return;
+  var o = document.getElementById('boot-error');
+  if (o) {
+    o.classList.remove('hidden');
+    var m = document.getElementById('boot-error-msg');
+    if (m) m.textContent = String(msg || 'Tidak diketahui');
+  }
+};
+window.addEventListener('error', function (e) {
+  window.__LUMINA_BOOT_ERROR__(e.message || (e.error && e.error.message) || 'Error saat loading');
+});
+setTimeout(function () {
+  if (!window.__LUMINA_BOOTED__) {
+    window.__LUMINA_BOOT_ERROR__('Aplikasi tidak selesai loading dalam 5 detik. Kemungkinan main.js gagal dimuat atau error saat init. Coba restart LuminaCode.');
+  }
+}, 5000);
+</script>
 </head>
 <body>
+<div id="boot-error" class="hidden">
+  <div class="boot-error-box">
+    <div class="boot-error-title">LuminaCode gagal dimuat</div>
+    <div id="boot-error-msg">Tidak diketahui.</div>
+    <div class="hint" style="margin-top:10px">Tutup jendela ini (tombol × di kanan atas) lalu jalankan lagi LuminaCode.exe. Kalau terus gagal, hapus folder LuminaCode lalu ekstrak ulang ZIP-nya.</div>
+  </div>
+</div>
 <div id="app">
   <!-- Title bar kustom ala VS Code (v2.6): logo + menu + judul jendela +
        tombol minimize/maximize/close sendiri dalam SATU baris.
-       decorations:false di tauri.conf.json — drag via data-tauri-drag-region
-       (tombol/menu di dalamnya tetap bisa diklik). -->
-  <div id="menubar" data-tauri-drag-region>
+       decorations:false di tauri.conf.json — drag HANYA via
+       data-tauri-drag-region pada area non-interaktif (#window-title dan
+       .titlebar-spacer). v2.6.1 (BUG 1): atribut itu sebelumnya ada di
+       SELURUH #menubar, sehingga di Windows hit-test OS (HTCAPTION)
+       menelan semua klik tombol/menu — tombol Close/Max/Min tidak bisa. -->
+  <div id="menubar">
     <span id="app-logo" title="LuminaCode"></span>
     <button class="menu-item" data-menu="file">File</button>
     <button class="menu-item" data-menu="edit">Edit</button>
@@ -22,8 +55,8 @@
     <button class="menu-item" data-menu="run">Run</button>
     <button class="menu-item" data-menu="terminal">Terminal</button>
     <button class="menu-item" data-menu="help">Help</button>
-    <span id="window-title">LuminaCode</span>
-    <span class="titlebar-spacer"></span>
+    <span id="window-title" data-tauri-drag-region>LuminaCode</span>
+    <span class="titlebar-spacer" data-tauri-drag-region></span>
     <div id="window-controls">
       <button id="btn-win-min" title="Minimize"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.4"/></svg></button>
       <button id="btn-win-max" title="Maximize"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
@@ -106,7 +139,8 @@
         <div class="panel-header">Extensions</div>
         <div class="settings-body">
           <input id="ext-search" placeholder="Search Extensions (Open VSX)" spellcheck="false">
-          <div class="hint">Browse Open VSX. Yang <b>bisa di-install</b> di LuminaCode: <b>theme pack</b> dan <b>snippet pack</b>. Extension VS Code lain butuh extension host, jadi hanya bisa di-browse (tombol Install tidak muncul).</div>
+          <div class="hint">Browse Open VSX. Yang <b>bisa di-install</b> di LuminaCode: <b>theme pack</b> dan <b>snippet pack</b> (tombol Install ada di tiap baris hasil). Extension VS Code lain butuh extension host, jadi hanya bisa di-browse — tombolnya menjelaskan kenapa.</div>
+          <div class="hint">Live Preview bawaan (pengganti extension Live Preview yang tidak bisa jalan di sini): <button id="btn-live-preview" class="btn-primary">Start Live Preview</button> <span id="live-preview-status"></span></div>
           <div id="ext-list"></div>
           <div id="ext-detail" class="hidden"></div>
         </div>
@@ -196,6 +230,9 @@
       </div>
     </div>
 
+    <!-- Handle resize panel AI (v2.6.1, BUG 3): drag kiri-kanan,
+         250–600px, tersimpan di localStorage. -->
+    <div id="ai-resizer" title="Seret untuk mengubah lebar panel AI"></div>
     <!-- Secondary Sidebar KANAN — AI Chat ala Antigravity (v2.6):
          sapaan + logo LuminaCode, model picker di BAWAH dekat input,
          riwayat Conversations, lampiran drag & drop / @ / /. -->
@@ -267,6 +304,7 @@
     <span id="st-errors" title="Problems">0 Problems</span>
     <span id="st-save-msg" title="Status simpan"></span>
     <span class="spacer"></span>
+    <button id="st-live" title="Live Preview: klik untuk mulai/berhenti (butuh folder terbuka)">Live Preview</button>
     <span id="st-model">Model: GPT 6 Sol</span>
     <span id="st-words"></span>
     <span id="st-spaces">Spaces: 2</span>

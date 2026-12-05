@@ -37,11 +37,20 @@ const { document } = window;
 
 // --- Mock Tauri ---
 let termIdSeq = 0;
+const invokeCalls = [];   // v2.6.1: urutan command yang dipanggil (untuk tes)
+const listenCalls = [];    // v2.6.1: event yang di-listen (untuk tes terminal)
 window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
+      invokeCalls.push(cmd);
       if (cmd === 'term_start') return ++termIdSeq;
       if (cmd === 'term_kill' || cmd === 'term_write' || cmd === 'term_resize') return 'ok';
+      if (cmd === 'term_poll') return 'PS C:\\test> '; // replay buffer (v2.6.1)
+      if (cmd === 'live_preview_start') return 8123;
+      if (cmd === 'live_preview_stop' || cmd === 'live_preview_status') return cmd === 'live_preview_status' ? { running: false, port: null } : 'ok';
+      if (cmd === 'win_minimize' || cmd === 'win_close') return undefined;
+      if (cmd === 'win_maximize_toggle') return true;
+      if (cmd === 'win_is_maximized') return false;
       if (cmd === 'read_text_file') return 'class ReconScanner:\n    pass\n';
       if (cmd === 'write_text_file') return undefined;
       if (cmd === 'pick_save') return null;
@@ -49,7 +58,7 @@ window.__TAURI__ = {
       throw new Error('invoke tak dikenal di tes: ' + cmd);
     },
   },
-  event: { listen: async () => () => {} },
+  event: { listen: async (ev) => { listenCalls.push(ev); return () => {}; } },
   window: {
     getCurrentWindow: () => ({
       minimize: async () => {}, maximize: async () => {}, unmaximize: async () => {},
@@ -110,7 +119,7 @@ async function test(name, fn) {
   catch (e) { console.error('  FAIL ' + name + '\n      ' + e.message); process.exitCode = 1; }
 }
 
-console.log('LuminaCode v2.6 — tes jsdom');
+console.log('LuminaCode v2.6.1 — tes jsdom');
 
 // 1) Markdown jawaban AI ke-render dengan marked asli
 await test('Markdown AI: **tebal** dan `kode` ke-render (marked asli)', async () => {
@@ -226,6 +235,114 @@ await test('Lampiran chat: chip muncul di atas input', async () => {
 await test('Quick Open tanpa folder: tampil petunjuk (bukan daftar kosong diam-diam)', async () => {
   T.renderQuickOpenList('');
   assert.ok(document.getElementById('quickopen-list').textContent.includes('Buka folder dulu'));
+});
+
+// ---------- v2.6.1 hotfix ----------
+// xterm tiruan + ResizeObserver tiruan (untuk tes terminal).
+class FakeTerminal {
+  constructor() { this.written = ''; this.element = document.createElement('div'); }
+  open() {}
+  onData() {}
+  onResize() {}
+  resize() {}
+  dispose() {}
+  write(d) { this.written += String(d); }
+  clear() { this.written = ''; }
+}
+window.Terminal = FakeTerminal;
+window.ResizeObserver = class { constructor() {} observe() {} unobserve() {} disconnect() {} };
+
+// 13) Tabel di fallbackMarkdown
+await test('v2.6.1 Tabel Markdown: fallback me-render | Bagian | Fungsi | jadi <table>', async () => {
+  const out = T.fallbackMarkdown('| Bagian | Fungsi |\n|---|---|\n| `dns_lookup()` | Ambil record DNS |\n| `run()` | Jalankan paralel |');
+  assert.ok(out.includes('<table>'), 'tidak ada <table>: ' + out);
+  assert.ok(out.includes('<th>Bagian</th>') && out.includes('<th>Fungsi</th>'), 'header salah: ' + out);
+  assert.ok(out.includes('<code>dns_lookup()</code>'), 'isi sel tidak ke-render: ' + out);
+  assert.ok(!out.includes('| Bagian |'), 'tabel mentah masih tampil');
+});
+
+// 14) Ikon file: width/height 16 eksplisit
+await test('v2.6.1 Ikon file: fileIconSvg punya width/height 16 (tidak raksasa)', async () => {
+  const svg = T.fileIconSvg('main.py');
+  assert.ok(svg.includes('width="16"') && svg.includes('height="16"'), 'atribut ukuran hilang: ' + svg);
+  const dir = T.fileIconSvg('src', true);
+  assert.ok(dir.includes('width="16"') && dir.includes('height="16"'), 'ikon folder hilang ukuran: ' + dir);
+});
+
+// 15) Quick Open: ArrowDown + Enter membuka file terpilih
+await test('v2.6.1 Quick Open: ArrowDown + Enter membuka file terpilih (bukan items[0])', async () => {
+  T.workspaceFiles.push({ path: '/tmp/aaa.py', name: 'aaa.py' });
+  T.workspaceFiles.push({ path: '/tmp/bbb.py', name: 'bbb.py' });
+  T.renderQuickOpenList('py');
+  const list = document.getElementById('quickopen-list');
+  assert.strictEqual(list._sel, 0, 'pilihan awal bukan 0');
+  const input = document.getElementById('quickopen-input');
+  input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  assert.strictEqual(list._sel, 1, 'ArrowDown tidak menggeser pilihan');
+  assert.ok(list.children[1].classList.contains('sel'), 'class sel tidak pindah');
+  input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await tick();
+  const active = T.tabs.find((x) => x.id === T.activeTabId);
+  assert.ok(active && active.path === '/tmp/bbb.py', 'Enter membuka file yang salah: ' + (active && active.path));
+  await T.closeTab(T.activeTabId);
+  T.workspaceFiles.length = 0; // bersihkan supaya tes lain tidak terpengaruh
+});
+
+// 16) Resizer panel AI: elemen ada, lebar di-clamp + tersimpan
+await test('v2.6.1 Resizer AI: handle ada, lebar di-clamp 250-600 dan tersimpan', async () => {
+  assert.ok(document.getElementById('ai-resizer'), 'elemen #ai-resizer tidak ada di DOM');
+  assert.strictEqual(T.applyAiWidth(400), 400);
+  assert.strictEqual(document.getElementById('secondary-sidebar').style.width, '400px');
+  assert.strictEqual(T.applyAiWidth(100), 250, 'clamp bawah 250 tidak jalan');
+  assert.ok(T.applyAiWidth(9999) <= 600, 'clamp atas 600 tidak jalan');
+  assert.strictEqual(T.applyAiWidth(320), 320);
+  assert.strictEqual(window.localStorage.getItem('luminacode.aiWidth'), '320');
+  T.applyAiWidth(300); // kembalikan ke default
+});
+
+// 17) Terminal: listener SEBELUM term_start + prompt awal via term_poll
+await test('v2.6.1 Terminal: listener terdaftar sebelum term_start; prompt awal via term_poll', async () => {
+  ['term-xterm', 'term-xterm-2'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      Object.defineProperty(el, 'clientWidth', { value: 800, configurable: true });
+      Object.defineProperty(el, 'clientHeight', { value: 400, configurable: true });
+    }
+  });
+  invokeCalls.length = 0; listenCalls.length = 0;
+  const t = await T.createTerminal('powershell');
+  assert.ok(t, 'createTerminal gagal');
+  assert.ok(listenCalls.includes('term-output'), 'listener term-output tidak terdaftar: ' + listenCalls.join(','));
+  assert.ok(invokeCalls.includes('term_start'), 'term_start tidak dipanggil');
+  assert.ok(invokeCalls.includes('term_poll'), 'term_poll tidak dipanggil (replay tidak diambil)');
+  assert.ok(t.replayed, 'flag replayed tidak di-set');
+  assert.ok(t.xterm.written.includes('PS C:\\test>'), 'prompt awal dari replay tidak tertulis ke xterm: ' + JSON.stringify(t.xterm.written));
+  await T.killTerminal(t.id);
+});
+
+// 18) Live Preview: start buka tab iframe, stop tampil pesan berhenti
+await test('v2.6.1 Live Preview: start buka tab iframe; stop tampil pesan berhenti', async () => {
+  T.setTestRootFolder('/tmp/test');
+  await T.startLivePreview();
+  assert.ok(T.livePreview.running, 'live preview tidak jalan');
+  assert.strictEqual(T.livePreview.port, 8123);
+  const tab = T.tabs.find((x) => x.preview === 'live');
+  assert.ok(tab, 'tab Live Preview tidak dibuat');
+  assert.ok(document.getElementById('file-preview').innerHTML.includes('<iframe'), 'iframe preview tidak ada');
+  assert.ok(document.getElementById('file-preview').innerHTML.includes('127.0.0.1:8123'), 'URL preview salah');
+  await T.stopLivePreview();
+  assert.ok(!T.livePreview.running, 'live preview masih jalan setelah stop');
+  assert.ok(document.getElementById('file-preview').innerHTML.includes('berhenti'), 'pesan berhenti tidak tampil');
+  await T.closeTab(tab.id);
+  T.setTestRootFolder('');
+});
+
+// 19) Window controls: winCmd memanggil command Rust
+await test('v2.6.1 Window controls: winCmd memanggil command Rust win_minimize', async () => {
+  invokeCalls.length = 0;
+  const ok = await T.winCmd('win_minimize');
+  assert.ok(ok, 'winCmd gagal');
+  assert.ok(invokeCalls.includes('win_minimize'), 'command Rust win_minimize tidak dipanggil: ' + invokeCalls.join(','));
 });
 
 console.log(`\n${passed} tes lolos${process.exitCode ? ' (ADA YANG GAGAL)' : ''}`);

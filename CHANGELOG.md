@@ -1,5 +1,42 @@
 # Changelog LuminaCode
 
+## v2.6.1.12.2026 (2026-12-05)
+
+Hotfix dari hasil tes user di laptop Windows asli (6 bug, screenshot v2.6).
+
+### Bug yang diperbaiki
+- **Tombol Close/Maximize/Minimize tidak bisa (+ layar putih)** — akar
+  masalah: seluruh `#menubar` dibungkus `data-tauri-drag-region`, jadi
+  hit-test OS menelan semua klik. Drag-region kini hanya di judul +
+  spacer; tombol window lewat command Rust baru (`win_minimize`,
+  `win_maximize_toggle`, `win_close`, `win_is_maximized`). Boot-watchdog:
+  kalau init gagal, tampil overlay error (bukan layar putih).
+- **Tabel Markdown jawaban AI tidak ke-render** — `fallbackMarkdown()`
+  kini mem-parsing tabel GFM (`| A | B |` + `|---|---|`) jadi
+  `<table>`; jalur fallback-lah yang dipakai di mesin user (marked
+  tidak ke-load). CSS tabel VS Code sudah ada.
+- **Panel AI terlalu sempit** — handle resize di tepi kiri panel AI,
+  drag kiri-kanan, clamp 250–600px (maks 50% lebar jendela), lebar
+  tersimpan di localStorage dan dipulihkan saat startup.
+- **Terminal tidak bisa kebuka** — listener `term-output` kini
+  didaftarkan SEBELUM `term_start` (sebelumnya sesudah, prompt awal
+  hilang); jaring pengaman replay di Rust: buffer 64 KB per sesi +
+  command `term_poll` yang diambil sekali setelah terminal terdaftar.
+- **Ctrl+P amburadul** — `fileIconSvg()` kini punya width/height 16
+  eksplisit + rule CSS `.file-ico`; Quick Open kini punya indeks
+  terpilih (ArrowUp/Down + Enter membuka file yang terpilih, bukan
+  selalu items[0]).
+- **Extension tidak bisa diklik untuk install** — tombol Install kini
+  ada di tiap baris hasil Open VSX (label jujur dari kategori:
+  "Install" untuk theme/snippet pack, "Tidak bisa di-install (butuh
+  extension host)" untuk lainnya, tetap bisa diklik untuk penjelasan).
+  **Live Preview bawaan (baru)**: server HTTP lokal di Rust
+  (127.0.0.1:PORT, tanpa dependensi baru) — Start/Stop dari Command
+  Palette, tombol status bar, atau panel Extensions; tab preview
+  berisi iframe; auto-reload tiap Ctrl+S (versi di-bump di
+  `write_text_file`). Pengganti extension Live Preview yang memang
+  tidak bisa jalan tanpa extension host.
+
 ## v2.6.12.2026 (2026-12-05)
 
 Revisi besar dari hasil tes user di laptop Windows asli (33 screenshot vs

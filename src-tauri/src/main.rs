@@ -6,8 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::Emitter;
+use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Serialize)]
@@ -75,7 +81,11 @@ fn read_text_file(path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn write_text_file(path: String, content: String) -> Result<(), String> {
-    fs::write(&path, content).map_err(|e| format!("Gagal simpan file: {e}"))
+    fs::write(&path, content).map_err(|e| format!("Gagal simpan file: {e}"))?;
+    // v2.6.1: setiap save menaikkan versi Live Preview → tab preview
+    // yang mem-poll /__lumina_version akan auto-reload.
+    LIVE_VERSION.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Dialog pilih folder native Windows.
@@ -182,6 +192,49 @@ fn new_window() -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("Gagal buka jendela baru: {e}"))?;
     Ok("Jendela LuminaCode baru dibuka.".into())
+}
+
+// ---------------------------------------------------------------------------
+// v2.6.1 — perintah kontrol jendela via Rust (BUG 1: tombol Close /
+// Maximize / Minimize tidak bisa). Akar masalah: title bar kustom
+// memakai `data-tauri-drag-region` di seluruh #menubar, jadi di Windows
+// hit-test OS (HTCAPTION) menelan semua klik; dan fallback JS
+// `window.close()` tidak berbuat apa-apa di WebView. Perintah Rust ini
+// memanggil API window Tauri langsung — tidak bergantung pada hit-test
+// WebView sama sekali.
+// ---------------------------------------------------------------------------
+fn main_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
+    app.get_webview_window("main")
+        .ok_or_else(|| "Jendela main tidak ditemukan.".to_string())
+}
+
+#[tauri::command]
+fn win_minimize(app: tauri::AppHandle) -> Result<(), String> {
+    main_window(&app)
+        .and_then(|w| w.minimize().map_err(|e| format!("Gagal minimize: {e}")))
+}
+
+#[tauri::command]
+fn win_maximize_toggle(app: tauri::AppHandle) -> Result<bool, String> {
+    let w = main_window(&app)?;
+    let maxed = w.is_maximized().map_err(|e| format!("Gagal baca state maximize: {e}"))?;
+    if maxed {
+        w.unmaximize().map_err(|e| format!("Gagal unmaximize: {e}"))?;
+    } else {
+        w.maximize().map_err(|e| format!("Gagal maximize: {e}"))?;
+    }
+    Ok(!maxed)
+}
+
+#[tauri::command]
+fn win_close(app: tauri::AppHandle) -> Result<(), String> {
+    main_window(&app).and_then(|w| w.close().map_err(|e| format!("Gagal close: {e}")))
+}
+
+#[tauri::command]
+fn win_is_maximized(app: tauri::AppHandle) -> Result<bool, String> {
+    main_window(&app)
+        .and_then(|w| w.is_maximized().map_err(|e| format!("Gagal baca state maximize: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,14 +391,18 @@ async fn ai_chat(
 /// term_start gagal dengan pesan jelas, bukan panel kosong).
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::io::Write;
 
 struct TermSession {
     writer: Box<dyn Write + Send>,
     master: Box<dyn portable_pty::MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send>,
+    // v2.6.1 (BUG 4): buffer replay — output PTY yang ter-emit SEBELUM
+    // listener frontend terdaftar (prompt awal PowerShell) tersimpan di
+    // sini (capped 64 KB) dan bisa diambil sekali via `term_poll`.
+    // Tanpa ini, prompt awal hilang selamanya karena event Tauri yang
+    // datang sebelum `listen()` tidak di-replay.
+    replay: Arc<Mutex<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -447,12 +504,22 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>)
     let master = pair.master;
     let id = TERM_NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let app2 = app.clone();
+    let replay = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let replay2 = replay.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    // Simpan ke buffer replay (capped 64 KB — buang dari depan).
+                    if let Ok(mut rb) = replay2.lock() {
+                        rb.extend_from_slice(&buf[..n]);
+                        if rb.len() > 65536 {
+                            let excess = rb.len() - 65536;
+                            rb.drain(..excess);
+                        }
+                    }
                     let text = String::from_utf8_lossy(&buf[..n]).to_string();
                     if app2
                         .emit("term-output", TermOutput { id, text })
@@ -475,10 +542,31 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>)
                 writer,
                 master,
                 child,
+                replay,
             },
         );
     }
     Ok(id)
+}
+
+/// v2.6.1 (BUG 4): ambil + kosongkan buffer replay satu sesi terminal.
+/// Dipanggil sekali oleh frontend setelah terminal terdaftar di daftar
+/// (setelah `term_start` + xterm dibuka) — mengembalikan output yang
+/// ter-emit sebelum listener terdaftar, mis. prompt awal PowerShell.
+#[tauri::command]
+fn term_poll(id: u32) -> Result<String, String> {
+    let map = term_state()
+        .lock()
+        .map_err(|e| format!("Terminal lock: {e}"))?;
+    let s = map.get(&id).ok_or("Terminal belum dimulai / sudah dimatikan.")?;
+    let bytes = match s.replay.lock() {
+        Ok(mut rb) => {
+            let out: Vec<u8> = rb.drain(..).collect();
+            out
+        }
+        Err(_) => Vec::new(),
+    };
+    Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
 #[tauri::command]
@@ -1354,6 +1442,240 @@ async fn install_ovsx_extension(download_url: String) -> Result<OvsxInstall, Str
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// v2.6.1 — Live Preview bawaan (BUG 6: user mau install Live Preview dari
+// Open VSX, tapi extension itu butuh extension host VS Code sehingga
+// tidak bisa jalan di LuminaCode). Pengganti native: server HTTP lokal
+// (std::net::TcpListener saja, tanpa dependensi baru) yang melayani file
+// dari root project di 127.0.0.1:PORT, dengan auto-reload: file .html
+// disuntik script yang mem-poll /__lumina_version tiap 1 detik; versi
+// di-bump di write_text_file (setiap Ctrl+S) — simpan file → preview
+// reload sendiri. Hanya melayani dalam root project (canonicalize +
+// starts_with) — cegah path traversal.
+// ---------------------------------------------------------------------------
+static LIVE_VERSION: AtomicU64 = AtomicU64::new(0);
+
+struct LivePreviewState {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+static LIVE_PREVIEW: OnceLock<Mutex<Option<LivePreviewState>>> = OnceLock::new();
+fn live_preview_state() -> &'static Mutex<Option<LivePreviewState>> {
+    LIVE_PREVIEW.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Debug, Serialize)]
+struct LivePreviewStatus {
+    running: bool,
+    port: Option<u16>,
+}
+
+fn live_content_type(ext: &str) -> &'static str {
+    match ext {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn live_respond(mut stream: TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn handle_live_conn(mut stream: TcpStream, root: &Path) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = [0u8; 16384];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+    let first = req.lines().next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("/");
+    if method != "GET" {
+        live_respond(stream, "405 Method Not Allowed", "text/plain", b"Method tidak didukung.");
+        return;
+    }
+    // Endpoint versi untuk auto-reload.
+    if raw_path == "/__lumina_version" {
+        let v = LIVE_VERSION.load(Ordering::SeqCst).to_string();
+        live_respond(stream, "200 OK", "text/plain", v.as_bytes());
+        return;
+    }
+    let decoded = url_decode(raw_path);
+    let rel = decoded.trim_start_matches('/').split('?').next().unwrap_or("");
+    let mut target = root.to_path_buf();
+    if !rel.is_empty() {
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                live_respond(stream, "403 Forbidden", "text/plain", b"Akses di luar root project dilarang.");
+                return;
+            }
+            target.push(seg);
+        }
+    }
+    if target.is_dir() {
+        target.push("index.html");
+    }
+    // canonicalize + starts_with: cegah path traversal.
+    let canon = match target.canonicalize() {
+        Ok(c) => c,
+        Err(_) => {
+            live_respond(stream, "404 Not Found", "text/plain", b"File tidak ditemukan.");
+            return;
+        }
+    };
+    if !canon.starts_with(root) || !canon.is_file() {
+        live_respond(stream, "404 Not Found", "text/plain", b"File tidak ditemukan.");
+        return;
+    }
+    let bytes = match fs::read(&canon) {
+        Ok(b) => b,
+        Err(_) => {
+            live_respond(stream, "404 Not Found", "text/plain", b"File tidak ditemukan.");
+            return;
+        }
+    };
+    let ext = canon
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let ctype = live_content_type(&ext);
+    let body: Vec<u8> = if ext == "html" || ext == "htm" {
+        // Suntik script auto-reload (poll /__lumina_version tiap 1 detik).
+        let mut html = String::from_utf8_lossy(&bytes).to_string();
+        let script = "<script>(function(){var v=null;setInterval(async function(){try{var r=await fetch('/__lumina_version');var t=await r.text();if(v===null){v=t;}else if(v!==t){location.reload();}}catch(e){}},1000);})();</script>";
+        if let Some(pos) = html.to_lowercase().rfind("</body>") {
+            html.insert_str(pos, script);
+        } else {
+            html.push_str(script);
+        }
+        html.into_bytes()
+    } else {
+        bytes
+    };
+    live_respond(stream, "200 OK", ctype, &body);
+}
+
+#[tauri::command]
+fn live_preview_start(root: String) -> Result<u16, String> {
+    let _ = live_preview_stop();
+    let root_path = Path::new(&root)
+        .canonicalize()
+        .map_err(|e| format!("Folder tidak valid: {e}"))?;
+    if !root_path.is_dir() {
+        return Err("Folder project tidak ditemukan.".into());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Gagal bind Live Preview: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Gagal baca port Live Preview: {e}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Gagal set nonblocking: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    std::thread::spawn(move || loop {
+        if stop2.load(Ordering::Relaxed) {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let root2 = root_path.clone();
+                std::thread::spawn(move || handle_live_conn(stream, &root2));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break,
+        }
+    });
+    {
+        let mut st = live_preview_state()
+            .lock()
+            .map_err(|e| format!("Live Preview lock: {e}"))?;
+        *st = Some(LivePreviewState { port, stop });
+    }
+    Ok(port)
+}
+
+#[tauri::command]
+fn live_preview_stop() -> Result<(), String> {
+    let mut st = live_preview_state()
+        .lock()
+        .map_err(|e| format!("Live Preview lock: {e}"))?;
+    if let Some(s) = st.take() {
+        s.stop.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn live_preview_status() -> Result<LivePreviewStatus, String> {
+    let st = live_preview_state()
+        .lock()
+        .map_err(|e| format!("Live Preview lock: {e}"))?;
+    match &*st {
+        Some(s) => Ok(LivePreviewStatus {
+            running: true,
+            port: Some(s.port),
+        }),
+        None => Ok(LivePreviewStatus {
+            running: false,
+            port: None,
+        }),
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1367,12 +1689,20 @@ fn main() {
             pick_save,
             read_binary_file,
             new_window,
+            win_minimize,
+            win_maximize_toggle,
+            win_close,
+            win_is_maximized,
             get_models,
             ai_chat,
             term_start,
             term_write,
             term_resize,
             term_kill,
+            term_poll,
+            live_preview_start,
+            live_preview_stop,
+            live_preview_status,
             install_ovsx_extension,
             git_log,
             git_commit,

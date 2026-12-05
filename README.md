@@ -1,12 +1,12 @@
-# LuminaCode v2.6.12.2026
+# LuminaCode v2.6.1.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.6.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.6.12+2026` karena Cargo (semver) menolak
+**Versi tampil: `2.6.1.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.6.1+2026` karena Cargo (semver) menolak
 `2.5.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
 welcome page, About) yang tampil tetap `2.5.12.2026` persis seperti
@@ -44,7 +44,7 @@ Mencakup: Markdown AI ke-render (marked asli + fallback bawaan),
 tutup tab terakhir mengosongkan editor, Ctrl+W, Ctrl+L, model picker,
 diff, empty state, Conversations, lampiran, Quick Open.
 
-## Yang baru di v2.6.12.2026
+## Yang baru di v2.6.1.12.2026
 
 Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
 
@@ -73,7 +73,7 @@ Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
 
 ## Instalasi (Windows 11)
 
-1. Download `LuminaCode-v2.6.12.2026-windows-portable.zip` dari
+1. Download `LuminaCode-v2.6.1.12.2026-windows-portable.zip` dari
    [Releases](../../releases) (atau dari artifact CI).
 2. Ekstrak, jalankan `LuminaCode.exe` — tanpa install, tanpa admin.
 3. Syarat: WebView2 (sudah bawaan Windows 11).

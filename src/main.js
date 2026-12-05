@@ -248,10 +248,12 @@ function initLogos() {
 // ---------- Ikon file (gaya Seti/Codicon, inline SVG, tanpa emoji) ----------
 const FILE_ICONS = { js: '#f7df1e', ts: '#3178c6', jsx: '#61dafb', tsx: '#61dafb', json: '#cbcb41', html: '#e44d26', css: '#42a5f5', scss: '#cd6799', py: '#3776ab', md: '#519aba', rs: '#dea584', go: '#00add8', java: '#e76f00', kt: '#7f52ff', c: '#5555ff', cpp: '#649ad2', h: '#649ad2', sh: '#4eaa25', ps1: '#012456', xml: '#e37933', yaml: '#cb171e', yml: '#cb171e', sql: '#e38c00', swift: '#f05138', txt: '#8a8a8a', toml: '#9c4221', ini: '#9c4221' };
 function fileIconSvg(name, isDir) {
-  if (isDir) return '<svg class="file-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="#dcb67a"/></svg>';
+  // v2.6.1 (BUG 5): width/height eksplisit 16 — tanpa ini SVG membesar
+  // mengikuti konten (ikon raksasa di Quick Open Ctrl+P).
+  if (isDir) return '<svg class="file-ico" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="#dcb67a"/></svg>';
   const ext = (name.split('.').pop() || '').toLowerCase();
   const color = FILE_ICONS[ext] || '#8a8a8a';
-  return '<svg class="file-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5h5.5L12 5v9.5H3z" fill="' + color + '" opacity=".9"/><path d="M8.5 1.5V5H12" fill="#1e1e1e" opacity=".35"/></svg>';
+  return '<svg class="file-ico" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5h5.5L12 5v9.5H3z" fill="' + color + '" opacity=".9"/><path d="M8.5 1.5V5H12" fill="#1e1e1e" opacity=".35"/></svg>';
 }
 function activeTab() { return tabs.find((t) => t.id === activeTabId) || null; }
 
@@ -660,6 +662,23 @@ function fallbackMarkdown(text) {
       continue;
     }
     if (inCode) { html += ln + '\n'; continue; }
+    // v2.6.1 (BUG 2): tabel Markdown — blok baris diawali `|` diikuti
+    // baris pemisah `|---|---|` (alignment :-- / --: / :-: juga diterima).
+    // Sebelumnya baris tabel jatuh ke <p> mentah (screenshot user).
+    if (/^\s*\|/.test(ln) && i + 1 < lines.length && /^\s*\|(\s*:?-+:?\s*\|)+\s*$/.test(lines[i + 1])) {
+      closeList();
+      const parseRow = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      const head = parseRow(ln);
+      html += '<table><thead><tr>' + head.map((c) => '<th>' + inline(c) + '</th>').join('') + '</tr></thead><tbody>';
+      i++; // lewati baris pemisah
+      while (i + 1 < lines.length && /^\s*\|/.test(lines[i + 1])) {
+        i++;
+        const cells = parseRow(lines[i]);
+        html += '<tr>' + cells.map((c) => '<td>' + inline(c) + '</td>').join('') + '</tr>';
+      }
+      html += '</tbody></table>';
+      continue;
+    }
     const h = ln.match(/^(#{1,4})\s+(.*)/);
     const ul = ln.match(/^\s*[-*]\s+(.*)/);
     const ol = ln.match(/^\s*\d+\.\s+(.*)/);
@@ -1027,6 +1046,15 @@ function openPreviewTab(path, kind) {
 async function showMediaPreview(t) {
   const box = $('file-preview'); if (!box) return;
   box.classList.remove('hidden');
+  // v2.6.1: tab Live Preview — iframe ke server lokal (lihat startLivePreview).
+  if (t.preview === 'live') {
+    if (t.liveStopped || !livePreview.running) {
+      box.innerHTML = '<div class="hint" style="padding:16px">Live Preview berhenti.<br><br>Klik tombol Live Preview di status bar (atau Command Palette &gt; Live Preview: Start) untuk jalan lagi.</div>';
+      return;
+    }
+    box.innerHTML = '<div class="media-wrap live-wrap"><iframe src="' + escapeHtml(livePreview.url) + '" sandbox="allow-scripts allow-same-origin" title="Live Preview"></iframe><div class="media-meta">Live Preview · ' + escapeHtml(livePreview.url) + ' — auto-reload saat file disimpan (Ctrl+S).</div></div>';
+    return;
+  }
   if (t.preview === 'binary') {
     const ext = (t.name.split('.').pop() || '').toUpperCase();
     box.innerHTML = '<div class="media-info"><div class="media-info-title">' + escapeHtml(t.name) + '</div><div class="hint">File biner' + (ext ? ' (' + escapeHtml(ext) + ')' : '') + ' — tidak bisa di-preview di editor LuminaCode.</div><div class="hint">' + escapeHtml(t.path || '') + '</div></div>';
@@ -1045,6 +1073,60 @@ async function showMediaPreview(t) {
   else if (t.preview === 'audio') box.innerHTML = '<div class="media-wrap"><audio src="' + t.dataUrl + '" controls autoplay></audio>' + meta + '</div>';
 }
 function hideMediaPreview() { const box = $('file-preview'); if (box) { box.classList.add('hidden'); box.innerHTML = ''; } }
+
+// ---------- Live Preview bawaan (v2.6.1, BUG 6) ----------
+// Pengganti extension Live Preview (ms-vscode.live-server) yang tidak
+// bisa jalan di LuminaCode (butuh extension host). Server HTTP lokal di
+// Rust (live_preview_start/stop/status) melayani root project;
+// file .html auto-reload tiap Ctrl+S (versi di-bump di write_text_file).
+let livePreview = { running: false, port: null, url: null, tabId: null };
+async function startLivePreview() {
+  if (livePreview.running) { focusLivePreviewTab(); return; }
+  if (!rootFolder) { alert('Buka folder dulu untuk Live Preview.'); return; }
+  try {
+    const port = await invoke('live_preview_start', { root: rootFolder });
+    livePreview = { running: true, port, url: 'http://127.0.0.1:' + port + '/', tabId: null };
+    openLivePreviewTab();
+    updateLiveStatus();
+    logOutput('Live Preview jalan di ' + livePreview.url);
+  } catch (e) { alert('Gagal mulai Live Preview:\n' + e); }
+}
+async function stopLivePreview() {
+  try { await invoke('live_preview_stop', {}); } catch (e) {}
+  livePreview.running = false; livePreview.port = null; livePreview.url = null;
+  const t = tabs.find((x) => x.id === livePreview.tabId);
+  if (t) { t.liveStopped = true; if (t.id === activeTabId) showTab(t); renderTabs(); }
+  livePreview.tabId = null;
+  updateLiveStatus();
+  logOutput('Live Preview berhenti.');
+}
+function toggleLivePreview() { if (livePreview.running) stopLivePreview(); else startLivePreview(); }
+function openLivePreviewTab() {
+  let t = tabs.find((x) => x.preview === 'live');
+  if (!t) {
+    t = { id: 'tab-live-' + Date.now(), path: livePreview.url, name: 'Live Preview', language: 'html', dirty: false, content: null, draft: null, preview: 'live', dataUrl: null, fileSize: 0 };
+    tabs.push(t);
+  }
+  t.liveStopped = false; t.path = livePreview.url; t.name = 'Live Preview';
+  livePreview.tabId = t.id; activeTabId = t.id; showTab(t); renderTabs(); renderStatus();
+  $('crumbs').textContent = 'Live Preview';
+}
+function focusLivePreviewTab() {
+  const t = tabs.find((x) => x.id === livePreview.tabId) || tabs.find((x) => x.preview === 'live');
+  if (t) { activeTabId = t.id; showTab(t); renderTabs(); }
+}
+function updateLiveStatus() {
+  const b = $('st-live');
+  if (b) {
+    b.textContent = livePreview.running ? 'Live Preview: ON :' + livePreview.port : 'Live Preview';
+    b.classList.toggle('on', livePreview.running);
+    b.title = livePreview.running ? 'Live Preview jalan di ' + livePreview.url + ' — klik untuk stop' : 'Live Preview: klik untuk mulai (butuh folder terbuka)';
+  }
+  const s = $('live-preview-status');
+  if (s) s.textContent = livePreview.running ? 'Jalan di ' + livePreview.url : '';
+  const bb = $('btn-live-preview');
+  if (bb) bb.textContent = livePreview.running ? 'Stop Live Preview' : 'Start Live Preview';
+}
 // ---------- Save (Ctrl+S) — WAJIB VERIFIKASI v2.5 ----------
 // saveActiveTab() menulis ke disk via command Rust `write_text_file`
 // (bukan cuma menandai dirty=false), lalu update dot dirty di tab +
@@ -1493,6 +1575,8 @@ const COMMANDS = [
   { id: 'newterm', label: 'New Terminal (Ctrl+Shift+`)', run: newTerminal },
   { id: 'killterm', label: 'Kill Terminal', run: killTerminal },
   { id: 'termrestart', label: 'Restart Terminal', run: restartTerminal },
+  { id: 'live-start', label: 'Live Preview: Start', run: startLivePreview },
+  { id: 'live-stop', label: 'Live Preview: Stop', run: stopLivePreview },
   { id: 'terminal', label: 'Toggle Terminal (Ctrl+`)', run: toggleTerminal },
   { id: 'settings', label: 'Buka Settings', run: () => showPanel('settings') },
   { id: 'shortcuts', label: 'Keyboard Shortcuts (Ctrl+K Ctrl+S)', run: openShortcutsModal },
@@ -1793,9 +1877,25 @@ function getTauriWindow() {
   return null;
 }
 async function closeWindowApp() {
-  const w = getTauriWindow();
-  if (w) { try { await w.close(); return; } catch (e) {} }
+  // v2.6.1 (BUG 1): utamakan command Rust (win_close) — window.close()
+  // di WebView tidak berbuat apa-apa dan fallback JS getCurrentWindow
+  // juga gagal kalau hit-test menelan klik. window.close() hanya
+  // usaha terakhir (mis. jalan di browser biasa).
+  if (await winCmd('win_close')) return;
   window.close();
+}
+// v2.6.1 (BUG 1): kontrol jendela lewat command Rust — tidak bergantung
+// pada hit-test WebView. Fallback ke API JS __TAURI__.window kalau
+// command Rust belum tersedia (mis. build lama).
+async function winCmd(cmd) {
+  try { await invoke(cmd, {}); return true; } catch (e) {}
+  const w = getTauriWindow(); if (!w) return false;
+  try {
+    if (cmd === 'win_minimize') await w.minimize();
+    else if (cmd === 'win_maximize_toggle') { if (await w.isMaximized()) await w.unmaximize(); else await w.maximize(); }
+    else if (cmd === 'win_close') await w.close();
+    return true;
+  } catch (e2) { return false; }
 }
 function openAiPanel() { showPanel('ai'); }
 async function openNewWindow() {
@@ -1864,6 +1964,7 @@ function renderQuickOpenList(q) {
     list.appendChild(el);
   });
   list._items = items;
+  list._sel = 0; // v2.6.1 (BUG 5): indeks terpilih — ArrowUp/Down + Enter memakainya.
 }
 function closeQuickFile() { $('quickopen-modal').classList.add('hidden'); if (editor) editor.focus(); }
 function openRecentProjects() {
@@ -1963,6 +2064,43 @@ function toggleSecondary(show) {
   const want = typeof show === 'boolean' ? show : sb.classList.contains('hidden');
   sb.classList.toggle('hidden', !want);
   if (want) { const inp = $('ai-input'); if (inp) inp.focus(); }
+}
+
+// ---------- Resize panel AI (v2.6.1, BUG 3) ----------
+// Panel AI sebelumnya fixed 300px tanpa handle. Drag handle di tepi kiri
+// panel: seret kiri = lebar tambah, seret kanan = lebar kurang.
+// Clamp 250–600px (dan maks 50% lebar jendela), tersimpan di localStorage.
+const AI_WIDTH_KEY = 'luminacode.aiWidth';
+function applyAiWidth(px) {
+  const sb = $('secondary-sidebar'); if (!sb) return 300;
+  const maxW = Math.min(600, Math.floor(window.innerWidth * 0.5));
+  const w = Math.max(250, Math.min(maxW, px | 0));
+  sb.style.width = w + 'px';
+  try { localStorage.setItem(AI_WIDTH_KEY, String(w)); } catch (e) {}
+  return w;
+}
+function restoreAiWidth() {
+  let w = 300;
+  try { const s = localStorage.getItem(AI_WIDTH_KEY); if (s) w = parseInt(s, 10) || 300; } catch (e) {}
+  return applyAiWidth(w);
+}
+function wireAiResizer() {
+  const rz = $('ai-resizer'); if (!rz) return;
+  rz.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    rz.classList.add('dragging');
+    const startX = e.clientX;
+    const sb = $('secondary-sidebar');
+    const startW = sb ? (sb.getBoundingClientRect().width || 300) : 300;
+    const move = (ev) => { applyAiWidth(startW + (startX - ev.clientX)); };
+    const up = () => {
+      rz.classList.remove('dragging');
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+    };
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+  });
 }
 
 // ---------- Settings form ----------
@@ -2582,8 +2720,13 @@ function termListen() {
       const p = e.payload;
       const id = (p && typeof p === 'object') ? p.id : activeTermId;
       const text = (p && typeof p === 'object') ? p.text : String(p || '');
-      const t = terminals.find((x) => x.id === id) || activeTerminal();
-      if (t && t.xterm) t.xterm.write(text);
+      const t = terminals.find((x) => x.id === id);
+      // v2.6.1 (BUG 4): tulis HANYA kalau terminal sudah terdaftar DAN
+      // replay awalnya sudah diambil (t.replayed). Output yang datang
+      // sebelum itu ada di buffer replay Rust (term_poll) — menulisnya
+      // di sini juga akan menduplikasi prompt awal, dan fallback ke
+      // activeTerminal() bisa menulis output ke terminal yang SALAH.
+      if (t && t.xterm && t.replayed) t.xterm.write(text);
     });
     window.__TAURI__.event.listen('term-exited', (e) => {
       const id = (typeof e.payload === 'number') ? e.payload : (e.payload && e.payload.id);
@@ -2628,6 +2771,10 @@ function showPrimaryTerminal(t) {
 }
 async function createTerminal(shell, opts) {
   opts = opts || {};
+  // v2.6.1 (BUG 4): daftarkan listener SEBELUM PTY di-start — PTY
+  // reader Rust langsung meng-emit output begitu shell jalan; event
+  // yang datang sebelum listen() hilang selamanya (termasuk prompt awal).
+  termListen();
   try { await loadXterm(); } catch (e) { updateTermStatus('Gagal muat terminal: ' + e.message); logOutput('Terminal: ' + e.message); return null; }
   const useShell = shell || termShell;
   let id;
@@ -2635,7 +2782,7 @@ async function createTerminal(shell, opts) {
   catch (e) { updateTermStatus('Gagal mulai terminal (' + shellLabel(useShell) + '): ' + e); logOutput('Terminal: gagal mulai ' + shellLabel(useShell) + ' — ' + e); return null; }
   const isSplit = !!opts.split;
   const wrap = isSplit ? $('term-xterm-2') : $('term-xterm');
-  const t = { id, name: shellLabel(useShell) + ' ' + (terminals.length + 1), shell: useShell, color: '', xterm: null, wrap, alive: true };
+  const t = { id, name: shellLabel(useShell) + ' ' + (terminals.length + 1), shell: useShell, color: '', xterm: null, wrap, alive: true, replayed: false };
   const xt = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: themeDef(settings.theme).termBg, foreground: themeDef(settings.theme).termFg } });
   try { xt.open(wrap); } catch (e) { updateTermStatus('Gagal buka terminal: ' + e.message); try { await invoke('term_kill', { id }); } catch (e2) {} return null; }
   xt.onData((d) => { if (t.alive) invoke('term_write', { id: t.id, data: d }).catch(() => {}); });
@@ -2645,7 +2792,16 @@ async function createTerminal(shell, opts) {
   terminals.push(t);
   if (isSplit) { splitTermId = id; $('term-split-wrap').classList.remove('hidden'); }
   else { activeTermId = id; xterm = xt; showPrimaryTerminal(t); }
-  termListen();
+  // v2.6.1 (BUG 4): ambil buffer replay SEKALI — output yang ter-emit
+  // sebelum terminal terdaftar (prompt awal PowerShell) ada di sini.
+  // t.replayed di-set di blok sinkron yang sama dengan penulisan hasil
+  // poll, supaya tidak ada event yang hilang/duplikat di antaranya
+  // (JS single-threaded: callback event tidak bisa menyela blok ini).
+  try {
+    const replay = await invoke('term_poll', { id });
+    if (replay) xt.write(replay);
+  } catch (e) { /* command lama / gagal poll — event tetap jalan */ }
+  t.replayed = true;
   renderTermList(); updateTermStatus();
   requestAnimationFrame(() => sizeTermFor(t));
   setTimeout(() => sizeTermFor(t), 300);
@@ -2674,7 +2830,9 @@ function toggleTerminal() {
   const panel = $('bottom-panel');
   const willShow = panel.classList.contains('hidden');
   panel.classList.toggle('hidden', !willShow);
-  if (willShow) { showBottomTab('terminal'); ensureTerminal(); if (xterm) xterm.focus(); }
+  // v2.6.1 (BUG 4): listener dulu sebelum ensureTerminal() (yang bisa
+  // memanggil createTerminal → term_start) supaya prompt awal tidak hilang.
+  if (willShow) { termListen(); showBottomTab('terminal'); ensureTerminal(); if (xterm) xterm.focus(); }
 }
 async function restartTerminal() {
   const t = activeTerminal();
@@ -2989,14 +3147,33 @@ async function searchOvsx(query) {
       namespace: e.namespace, name: e.name, displayName: e.displayName || e.name,
       description: e.description || '', version: e.version, downloadCount: e.downloadCount || 0,
       averageRating: e.averageRating, downloadUrl: e.files && e.files.download,
+      // v2.6.1 (BUG 6): kategori dipakai untuk label tombol Install per
+      // baris — hanya "Themes"/"Snippets" yang bisa di-install di sini.
+      categories: e.categories || [],
     }));
     box.innerHTML = '';
     if (!ovsxResults.length) { box.innerHTML = '<div class="hint" style="padding:8px">Tidak ada hasil untuk "' + escapeHtml(query) + '".</div>'; return; }
     ovsxResults.forEach((e) => {
       const el = document.createElement('div');
       el.className = 'ext-item';
-      el.innerHTML = '<div class="n">' + escapeHtml(e.displayName) + ' <span class="mid">' + escapeHtml(e.namespace + '.' + e.name) + '</span></div><div class="d">' + escapeHtml(e.description) + '</div><div class="d">v' + escapeHtml(e.version) + ' · ' + Number(e.downloadCount).toLocaleString() + ' download' + (e.averageRating ? ' · rating ' + e.averageRating : '') + '</div>';
+      // v2.6.1 (BUG 6): tombol Install LANGSUNG di tiap baris hasil —
+      // sebelumnya tombol hanya muncul di detail di bawah daftar (di
+      // luar pandangan, dikira tidak ada). Label jujur: theme/snippet
+      // pack = "Install"; lainnya = "Tidak bisa di-install" (tetap bisa
+      // diklik untuk penjelasan + info Live Preview bawaan kalau relevan).
+      const installable = (e.categories || []).some((c) => /theme|snippet/i.test(c));
+      const btnHtml = installable
+        ? '<button class="ext-install-btn" data-act="install">Install</button>'
+        : '<button class="ext-install-btn ext-install-no" data-act="explain" title="Klik untuk penjelasan">Tidak bisa di-install (butuh extension host)</button>';
+      el.innerHTML = '<div class="n">' + escapeHtml(e.displayName) + ' <span class="mid">' + escapeHtml(e.namespace + '.' + e.name) + '</span></div><div class="d">' + escapeHtml(e.description) + '</div><div class="d">v' + escapeHtml(e.version) + ' · ' + Number(e.downloadCount).toLocaleString() + ' download' + (e.averageRating ? ' · rating ' + e.averageRating : '') + '</div><div class="row" style="padding:2px 0">' + btnHtml + '</div>';
       el.onclick = () => showOvsxDetail(e);
+      const btn = el.querySelector('.ext-install-btn');
+      if (btn) btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        await showOvsxDetail(e);
+        if (installable) installOvsx(e);
+        // kalau tidak installable, detail sudah menjelaskan kenapa.
+      };
       box.appendChild(el);
     });
   } catch (e) {
@@ -3018,6 +3195,7 @@ async function showOvsxDetail(e) {
     + '<div class="d">' + escapeHtml(e.description || '') + '</div>'
     + '<div class="d">v' + escapeHtml(e.version) + ' · ' + Number(e.downloadCount).toLocaleString() + ' download' + (cats ? ' · ' + escapeHtml(cats) : '') + (license ? ' · ' + escapeHtml(license) : '') + '</div>'
     + '<div class="hint" style="margin:6px 0">LuminaCode tidak punya extension host VS Code — extension ini hanya bisa di-install kalau berupa <b>theme pack</b> atau <b>snippet pack</b>. Selain itu, browse-only.</div>'
+    + (/live|preview/i.test((e.displayName || '') + ' ' + e.name + ' ' + (e.description || '')) ? '<div class="hint" style="margin:6px 0">Untuk Live Preview, pakai <b>Live Preview bawaan LuminaCode</b> (tombol di panel Extensions / status bar, atau Command Palette &gt; Live Preview: Start) — tanpa extension, auto-reload tiap Ctrl+S.</div>' : '')
     + '<div class="row"><button id="btn-ovsx-install" class="btn-primary">Install (coba: theme/snippet)</button><button id="btn-ovsx-close">Tutup</button></div>'
     + '<div id="ovsx-install-status" class="hint"></div>';
   $('btn-ovsx-close').onclick = () => detail.classList.add('hidden');
@@ -3090,6 +3268,8 @@ $('btn-branch-close').onclick = () => $('branch-modal').classList.add('hidden');
 $('branch-modal').addEventListener('click', (e) => { if (e.target.id === 'branch-modal') $('branch-modal').classList.add('hidden'); });
 $('btn-term-close').onclick = () => $('bottom-panel').classList.add('hidden');
 $('btn-term-clear').onclick = () => clearTerminal();
+$('st-live').onclick = toggleLivePreview;
+$('btn-live-preview').onclick = toggleLivePreview;
 $('btn-term-new-menu').onclick = (e) => {
   e.stopPropagation();
   const r = e.target.getBoundingClientRect();
@@ -3129,9 +3309,21 @@ $('symbol-input').addEventListener('keydown', (e) => {
 $('quickopen-input').addEventListener('input', (e) => renderQuickOpenList(e.target.value));
 $('quickopen-input').addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeQuickFile();
-  if (e.key === 'Enter') {
-    const items = $('quickopen-list')._items || [];
-    if (items[0]) { closeQuickFile(); openFile(items[0].path); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    // v2.6.1 (BUG 5): navigasi daftar — sebelumnya Enter selalu memakai
+    // items[0] walau pengguna sudah menggeser pilihan.
+    e.preventDefault();
+    const list = $('quickopen-list'); const items = list._items || [];
+    if (!items.length) return;
+    let s = (list._sel == null ? 0 : list._sel) + (e.key === 'ArrowDown' ? 1 : -1);
+    s = (s + items.length) % items.length;
+    list._sel = s;
+    [...list.children].forEach((c, i) => c.classList.toggle('sel', i === s));
+  }
+  else if (e.key === 'Enter') {
+    const list = $('quickopen-list'); const items = list._items || [];
+    const sel = items[(list._sel == null ? 0 : list._sel)];
+    if (sel) { closeQuickFile(); openFile(sel.path); }
   }
 });
 $('btn-quickopen-close').onclick = closeQuickFile;
@@ -3139,16 +3331,14 @@ $('quickopen-modal').addEventListener('click', (e) => { if (e.target.id === 'qui
 $('btn-recent-close').onclick = () => $('recent-modal').classList.add('hidden');
 $('recent-modal').addEventListener('click', (e) => { if (e.target.id === 'recent-modal') $('recent-modal').classList.add('hidden'); });
 // v2.6: tombol window kustom (title bar) + double-click title = maximize.
-$('btn-win-min').onclick = async () => { const w = getTauriWindow(); if (w) { try { await w.minimize(); } catch (e) {} } };
-$('btn-win-max').onclick = async () => {
-  const w = getTauriWindow(); if (!w) return;
-  try { if (await w.isMaximized()) await w.unmaximize(); else await w.maximize(); } catch (e) {}
-};
+// v2.6.1 (BUG 1): lewat command Rust win_* — tombol tidak lagi bergantung
+// pada event mouse WebView (yang ditelan hit-test drag-region).
+$('btn-win-min').onclick = () => { winCmd('win_minimize'); };
+$('btn-win-max').onclick = () => { winCmd('win_maximize_toggle'); };
 $('btn-win-close').onclick = () => closeWindowApp();
-$('menubar').addEventListener('dblclick', async (e) => {
+$('menubar').addEventListener('dblclick', (e) => {
   if (e.target.closest('button')) return;
-  const w = getTauriWindow(); if (!w) return;
-  try { if (await w.isMaximized()) await w.unmaximize(); else await w.maximize(); } catch (e2) {}
+  winCmd('win_maximize_toggle');
 });
 $('empty-agent-cta').onclick = () => openAiPanel();
 document.querySelectorAll('.ptab[data-ptab]').forEach((b) => b.onclick = () => showBottomTab(b.dataset.ptab));
@@ -3262,7 +3452,11 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- Init ----------
-const APP_VERSION = '2.6.12.2026';
+// v2.6.1 (BUG 1): seluruh init dibungkus try/catch — kalau ada yang
+// throw saat startup, tampilkan overlay error (bukan layar putih diam).
+// Flag __LUMINA_BOOTED__ dimatikan oleh boot-watchdog di index.html.
+const APP_VERSION = '2.6.1.12.2026';
+try {
 document.documentElement.dataset.theme = settings.theme;
 $('welcome-version').textContent = APP_VERSION;
 $('shortcuts-version').textContent = APP_VERSION;
@@ -3273,6 +3467,9 @@ if (customThemes[settings.theme]) applyTheme(settings.theme);
 renderRecentFolders();
 renderTermList();
 updateTermStatus();
+restoreAiWidth();
+wireAiResizer();
+updateLiveStatus();
 const termSel = $('term-shell'); if (termSel) termSel.value = termShell;
 updateAiGreeting();
 wireAiDrop();
@@ -3288,6 +3485,11 @@ if (openOnce) { localStorage.removeItem('luminacode.openFolderOnce'); rootFolder
 if (rootFolder) setRootFolder(rootFolder);
 if (!tabs.length) showWelcome();
 if (!settings.baseUrl) $('ai-status').textContent = 'Isi Base URL + API key 9router di Settings dulu.';
+window.__LUMINA_BOOTED__ = true;
+} catch (err) {
+  if (window.__LUMINA_BOOT_ERROR__) window.__LUMINA_BOOT_ERROR__(err && err.message ? err.message : String(err));
+  else console.error(err);
+}
 
 // ---------- Test hook v2.6 ----------
 // Dipakai tes jsdom (tests/run-tests.mjs). Bukan API publik — hanya
@@ -3307,6 +3509,14 @@ window.__lcTest = {
   get welcomeVisible() { return welcomeVisible; },
   openQuickFile, closeQuickFile, renderQuickOpenList,
   get workspaceFiles() { return workspaceFiles; },
+  // v2.6.1: export untuk tes hotfix.
+  fileIconSvg, applyAiWidth, restoreAiWidth,
+  createTerminal, killTerminal,
+  get terminalsList() { return terminals; },
+  startLivePreview, stopLivePreview,
+  get livePreview() { return livePreview; },
+  setTestRootFolder(p) { rootFolder = p; },
+  winCmd, closeWindowApp,
   // Pasang Monaco tiruan untuk tes (tanpa CDN): {editor, monacoReady}.
   setMonacoMock(ed, mon) {
     editor = ed; monacoReady = true;
