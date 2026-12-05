@@ -7,7 +7,7 @@ Windows, bukan Chromium yang dibawa sendiri.
 
 **Versi tampil: `2.8.12.2026`.** Versi mesin di `Cargo.toml` /
 `tauri.conf.json` adalah `2.8.12+2026` karena Cargo (semver) menolak
-`2.7.1.12.2026` (empat komponen) — build metadata `+2026` adalah cara
+`2.8.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
 welcome page, About) yang tampil tetap `2.8.12.2026` persis seperti
 yang diminta.
