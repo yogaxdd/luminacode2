@@ -1268,6 +1268,93 @@ await test('v2.8.1 System prompt: GREP/GLOB/chunk + anti-potong REWRITE + ringka
   T.setTestRootFolder('');
 });
 
+// 63) Context menu Explorer: Rename memakai file yang DI-KLIK KANAN
+//     (bukan selectedTreeEntry yang bisa menunjuk file lain).
+await test('v2.8.1 Context menu Explorer: Rename menarget file yang di-klik kanan', async () => {
+  T.setTestRootFolder('/tmp/test');
+  await T.refreshTree();
+  // Expand folder src supaya main.py muncul di tree (2 file untuk uji).
+  const srcDir = [...document.querySelectorAll('#tree .tree-item.dir')].find((el) => (el.title || '') === '/tmp/test/src');
+  assert.ok(srcDir, 'folder src tidak ada di tree');
+  srcDir.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await tick(100);
+  const items = [...document.querySelectorAll('#tree .tree-item.file')];
+  const readme = items.find((el) => el.title === '/tmp/test/README.md');
+  const other = items.find((el) => el.title === '/tmp/test/src/main.py');
+  assert.ok(readme, 'item README.md tidak ada di tree');
+  assert.ok(other, 'item src/main.py tidak ada di tree setelah expand src');
+  // Pilih file lain dulu, lalu klik kanan README.md.
+  other.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  assert.strictEqual(T.selectedTreeEntry && T.selectedTreeEntry.path, other.title, 'seleksi tidak pindah ke file lain');
+  readme.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 50, clientY: 50 }));
+  const menu = document.getElementById('popup-menu');
+  assert.ok(!menu.classList.contains('hidden'), 'context menu tidak tampil');
+  const renameRow = [...menu.querySelectorAll('.menu-row')].find((r) => r.textContent.includes('Rename'));
+  assert.ok(renameRow, 'baris Rename tidak ada');
+  renameRow.click();
+  await tick(50);
+  const input = readme.querySelector('.tree-rename-input');
+  assert.ok(input, 'input rename TIDAK muncul di baris README.md (malah di file lain?)');
+  assert.strictEqual(input.value, 'README.md', 'input rename berisi nama yang salah: ' + input.value);
+  assert.ok(!other.querySelector('.tree-rename-input'), 'input rename malah muncul di file lain!');
+  input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await tick(50);
+});
+
+// 64) Context menu (popup) tertutup dengan Esc + klik di luar.
+await test('v2.8.1 Context menu: Esc menutup popup; klik di luar menutup popup', async () => {
+  T.setTestRootFolder('/tmp/test');
+  await T.refreshTree();
+  const item = [...document.querySelectorAll('#tree .tree-item.file')].find((el) => el.title === '/tmp/test/README.md');
+  assert.ok(item, 'item README.md tidak ada di tree');
+  item.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 50, clientY: 50 }));
+  const menu = document.getElementById('popup-menu');
+  assert.ok(!menu.classList.contains('hidden'), 'context menu tidak tampil');
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await tick(50);
+  assert.ok(menu.classList.contains('hidden'), 'popup TIDAK tertutup dengan Esc');
+  // Buka lagi, tutup dengan klik di luar.
+  item.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 50, clientY: 50 }));
+  assert.ok(!menu.classList.contains('hidden'), 'context menu tidak tampil (ronde 2)');
+  document.body.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await tick(50);
+  assert.ok(menu.classList.contains('hidden'), 'popup TIDAK tertutup dengan klik di luar');
+  // Posisi menu tidak keluar layar (clamp): klik di pojok kanan-bawah.
+  item.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 5000, clientY: 5000 }));
+  const left = parseInt(menu.style.left, 10), top = parseInt(menu.style.top, 10);
+  assert.ok(left >= 4 && left <= window.innerWidth, 'menu keluar layar horizontal: left=' + menu.style.left);
+  assert.ok(top >= 4 && top <= window.innerHeight, 'menu keluar layar vertikal: top=' + menu.style.top);
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await tick(50);
+});
+
+// 65) Menu konteks editor ala VS Code: item lengkap + berfungsi,
+//     tanpa item mati (tanpa Go to Definition).
+await test('v2.8.1 Menu konteks editor: Cut/Copy/Paste/Format/Go to Symbol/Command Palette muncul', async () => {
+  T.openTestTab('app.py', 'x = 1\n');
+  T.showEditorContextMenu(100, 100);
+  const menu = document.getElementById('popup-menu');
+  assert.ok(!menu.classList.contains('hidden'), 'menu konteks editor tidak tampil');
+  const txt = menu.textContent;
+  ['Cut', 'Copy', 'Paste', 'Format Document', 'Go to Symbol', 'Find', 'Command Palette', 'Select All'].forEach((label) => {
+    assert.ok(txt.includes(label), 'menu editor tidak ada: ' + label);
+  });
+  assert.ok(!txt.includes('Go to Definition'), 'menu editor berisi Go to Definition (mati — tidak ada language server)');
+  const rows = [...menu.querySelectorAll('.menu-row')];
+  assert.strictEqual(rows.length, 8, 'jumlah item menu editor salah: ' + rows.length);
+  const enabled = rows.filter((r) => !r.classList.contains('disabled'));
+  assert.ok(enabled.length >= 6, 'terlalu banyak item disabled di menu editor: ' + enabled.length + ' aktif');
+  // Klik Paste (selalu aktif) — tidak error dan menutup menu.
+  const pasteRow = rows.find((r) => r.textContent.includes('Paste'));
+  assert.ok(pasteRow, 'baris Paste tidak ditemukan');
+  pasteRow.click();
+  await tick(50);
+  assert.ok(menu.classList.contains('hidden'), 'menu editor tidak tertutup setelah klik');
+  // Menu konteks bawaan Monaco dimatikan di source (tidak ada dua menu).
+  const src = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
+  assert.ok(src.includes('contextmenu: false'), 'editor tidak mematikan menu konteks bawaan Monaco');
+});
+
 console.log(`\\n${passed} tes lolos${process.exitCode ? ' (ADA YANG GAGAL)' : ''}`);
 // main.js memasang setInterval (retry Discord RPC 60 dtk) — tanpa ini
 // proses Node tidak pernah keluar sendiri setelah tes selesai.

@@ -292,10 +292,15 @@ function initMonaco() {
       automaticLayout: true, minimap: { enabled: settings.minimap },
       fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
       tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
+      // v2.8.1: menu konteks bawaan Monaco dimatikan — LuminaCode memakai
+      // menu konteks sendiri (showEditorContextMenu) supaya isinya hanya
+      // aksi yang benar-benar jalan (tanpa "Go to Definition" mati).
+      contextmenu: false,
       ...intelliEditorOptions(),
     });
     monacoReady = true;
     bindEditorChanges(editor, 'left');
+    bindEditorContextMenu(editor);
     // Ctrl+S di DALAM Monaco (jaga-jaga document keydown tidak sampai):
     // langsung panggil save yang sama — tulis ke disk via Rust.
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveActiveTab());
@@ -750,9 +755,11 @@ function ensureRightEditor() {
     automaticLayout: true, minimap: { enabled: settings.minimap },
     fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
     tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
+    contextmenu: false, // v2.8.1: menu konteks sendiri (lihat bindEditorContextMenu)
     ...intelliEditorOptions(),
   });
   bindEditorChanges(editorRight, 'right');
+  bindEditorContextMenu(editorRight);
   editorRight.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveActiveTab());
   editorRight.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => { if (activeTabId) closeTab(activeTabId); });
   editorRight.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, () => openAiPanel());
@@ -1765,7 +1772,7 @@ function explorerContextMenu(en, x, y) {
   items.push(['Copy Path', null, () => copyText(en.path)]);
   items.push(['Copy Relative Path', null, () => copyText(rel)]);
   items.push(['—']);
-  items.push(['Rename', 'F2', () => startTreeRename(selectedTreeEntry)]);
+  items.push(['Rename', 'F2', () => startTreeRename({ path: en.path, name: en.name, isDir: en.is_dir, el: null })]);
   items.push(['Delete', null, () => deleteExplorerPath(en)]);
   items.push(['—']);
   items.push(['Add to AI Chat', 'Ctrl+I', () => { if (isDir) attachFolderByPath(en.path); else attachFileByPath(en.path); }]);
@@ -1833,8 +1840,15 @@ async function createDirAt(parent, name) {
 // v2.8 (#5): rename inline ala VS Code — input di dalam baris tree.
 function startTreeRename(entry) {
   if (!entry) return;
-  const el = entry.el;
-  if (!el || !el.isConnected) return;
+  // v2.8.1: el boleh tidak disertakan — cari baris tree-nya dari path.
+  // (Menu klik kanan memanggil dengan entry yang diklik, bukan dengan
+  // selectedTreeEntry yang bisa menunjuk file lain.)
+  let el = entry.el;
+  if (!el || !el.isConnected) {
+    el = [...document.querySelectorAll('#tree .tree-item')].find((x) => (x.dataset.path || x.title || '') === entry.path);
+    if (!el) return;
+    entry = { ...entry, el };
+  }
   if (el.querySelector('.tree-rename-input')) return;
   const spans = el.querySelectorAll('span');
   const nameSpan = spans[spans.length - 1];
@@ -2325,6 +2339,42 @@ function showPopup(items, x, y) {
   dd.classList.remove('hidden');
 }
 function hidePopup() { const dd = $('popup-menu'); if (dd) dd.classList.add('hidden'); }
+// ---------- Menu konteks editor v2.8.1 ----------
+// Ala VS Code, tapi HANYA berisi aksi yang benar-benar jalan di
+// LuminaCode (tanpa "Go to Definition" mati — tidak ada language
+// server; gantinya "Go to Symbol" yang memang ada). Menu konteks
+// bawaan Monaco dimatikan (contextmenu: false saat create editor)
+// supaya tidak ada dua menu / item mati.
+function showEditorContextMenu(x, y) {
+  const hasSel = (() => { try { const s = editor && editor.getSelection ? editor.getSelection() : null; return !!(s && !s.isEmpty()); } catch (e) { return false; } })();
+  const hasEditor = !!(editor && editor.getModel && editor.getModel());
+  const items = [
+    ['Cut', 'Ctrl+X', () => { if (editor) editor.trigger('menu', 'editor.action.clipboardCutAction', null); }, { disabled: !hasSel }],
+    ['Copy', 'Ctrl+C', () => { if (editor) editor.trigger('menu', 'editor.action.clipboardCopyAction', null); }, { disabled: !hasSel }],
+    ['Paste', 'Ctrl+V', () => { if (editor) editor.trigger('menu', 'editor.action.clipboardPasteAction', null); }],
+    ['—'],
+    ['Format Document', 'Shift+Alt+F', () => formatDocument(), { disabled: !hasEditor }],
+    ['Go to Symbol', 'Ctrl+Shift+O', () => openSymbolPalette(), { disabled: !hasEditor }],
+    ['Find', 'Ctrl+F', () => { if (editor) { const a = editor.getAction('actions.find'); if (a) a.run(); } }, { disabled: !hasEditor }],
+    ['—'],
+    ['Command Palette...', 'Ctrl+Shift+P', () => openPalette()],
+    ['Select All', 'Ctrl+A', () => { if (editor) { const a = editor.getAction('editor.action.selectAll'); if (a) a.run(); } }, { disabled: !hasEditor }],
+  ];
+  showPopup(items, x, y);
+}
+function bindEditorContextMenu(ed) {
+  if (!ed || typeof ed.onContextMenu !== 'function') return;
+  try {
+    ed.onContextMenu((e) => {
+      if (e && e.event) {
+        if (typeof e.event.preventDefault === 'function') e.event.preventDefault();
+        const x = (e.event.posx != null ? e.event.posx : e.event.clientX) || 0;
+        const y = (e.event.posy != null ? e.event.posy : e.event.clientY) || 0;
+        showEditorContextMenu(x, y);
+      }
+    });
+  } catch (err) { /* menu konteks editor opsional — jangan crash */ }
+}
 function openMenu(name, btn) {
   const dd = $('menu-dropdown');
   if (openMenuName === name) { closeMenu(); return; }
@@ -2383,7 +2433,7 @@ document.addEventListener('click', (e) => {
   if (!e.target.closest('#popup-menu') && !e.target.closest('.chat-item-menu') && !e.target.closest('#btn-term-new-menu') && !e.target.closest('.term-list-item')) hidePopup();
   if (!e.target.closest('#ai-model-menu') && !e.target.closest('#ai-model-btn') && !e.target.closest('#ai-model-chip')) closeModelMenu();
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeMenu(); hidePopup(); } });
 
 // ---------- Aksi menu v2.6 ----------
 function getTauriWindow() {
@@ -5612,6 +5662,7 @@ window.__lcTest = {
   tryAutoApplyAi, undoAutoApply, showAutoApplyDiff, isPathInProject, setAutoApply,
   parseEditBlocks, parseRewriteBlocks, stripEditBlocks, applyAgentEdits, applySearchReplace, countCjk, computeEditedText, addCodeCopyButtons,
   parseGrepBlocks, parseGlobBlocks, stripGrepBlocks, stripGlobBlocks, globMatch, grepProject, globProject, estimateTokens, buildApiMessages, dedupOldMessage, isIncompleteRewrite,
+  showEditorContextMenu, bindEditorContextMenu, showPopup, hidePopup,
   get lastAutoApplyBatch() { return lastAutoApplyBatch; },
   get lastAutoApply() { return lastAutoApply; },
   get chatHistory() { return chatHistory; },
