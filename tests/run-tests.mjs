@@ -42,6 +42,7 @@ const listenCalls = [];    // v2.6.1: event yang di-listen (untuk tes terminal)
 let aiChatScript = [];   // v2.7: jawaban AI yang di-script per tes (ai_chat)
 let lastAiChatMessages = null; // v2.7: pesan terakhir yang dikirim ke ai_chat
 let failTermStart = false; // v2.7: kalau true, term_start melempar (tes regresi)
+let discordCalls = []; // v2.7.1: argumen discord_rpc_update per pemanggilan
 window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
@@ -63,8 +64,23 @@ window.__TAURI__ = {
       if (cmd === 'read_text_file') return 'class ReconScanner:\n    pass\n';
       if (cmd === 'write_text_file') return undefined;
       if (cmd === 'pick_save') return null;
+      // v2.7.1: klasifikasi path untuk drag & drop OS + Discord RPC.
+      if (cmd === 'stat_path') {
+        const sp = (args && args.path) || '';
+        if (sp === '/tmp/dropfolder') return { is_dir: true, is_file: false };
+        return { is_dir: false, is_file: true };
+      }
+      if (cmd === 'discord_rpc_update') { discordCalls.push(args || {}); return undefined; }
+      if (cmd === 'git_info') return { branch: 'main', changed: [], ahead: 0, behind: 0, git_available: true, branches: ['main'] };
       if (cmd === 'list_dir') {
         const p = (args && args.path) || '';
+        if (p === '/tmp/dropfolder') return [
+          { name: 'README.md', path: '/tmp/dropfolder/README.md', is_dir: false },
+          { name: 'src', path: '/tmp/dropfolder/src', is_dir: true },
+        ];
+        if (p === '/tmp/dropfolder/src') return [
+          { name: 'app.py', path: '/tmp/dropfolder/src/app.py', is_dir: false },
+        ];
         if (p === '/tmp/test') return [
           { name: 'README.md', path: '/tmp/test/README.md', is_dir: false },
           { name: 'src', path: '/tmp/test/src', is_dir: true },
@@ -139,7 +155,7 @@ async function test(name, fn) {
   catch (e) { console.error('  FAIL ' + name + '\n      ' + e.message); process.exitCode = 1; }
 }
 
-console.log('LuminaCode v2.7 — tes jsdom');
+console.log('LuminaCode v2.7.1 — tes jsdom');
 
 // 1) Markdown jawaban AI ke-render dengan marked asli
 await test('Markdown AI: **tebal** dan `kode` ke-render (marked asli)', async () => {
@@ -556,4 +572,70 @@ await test('v2.7 Terminal regresi: term_start gagal → null + status error; ens
   failTermStart = false;
 });
 
+// 30) v2.7.1 OS drop folder -> buka sebagai workspace (rootFolder berubah, tree terisi)
+await test('v2.7.1 OS drop folder: buka sebagai workspace', async () => {
+  await T.handleOsDrop(['/tmp/dropfolder'], null);
+  assert.strictEqual(T.rootFolder, '/tmp/dropfolder', 'rootFolder tidak berubah jadi folder yang di-drop');
+  const items = document.querySelectorAll('#tree .tree-item');
+  assert.ok(items.length >= 2, 'tree Explorer tidak terisi setelah drop folder');
+});
+
+// 31) v2.7.1 OS drop file -> buka di tab editor
+await test('v2.7.1 OS drop file: buka di tab editor', async () => {
+  const before = T.tabs.length;
+  await T.handleOsDrop(['/tmp/dropfolder/README.md'], null);
+  assert.strictEqual(T.tabs.length, before + 1, 'tab baru tidak dibuka untuk file yang di-drop');
+  assert.ok(T.tabs.some((t) => t.path === '/tmp/dropfolder/README.md'), 'tab file yang di-drop tidak ditemukan');
+});
+
+// 32) v2.7.1 Overlay drop: enter tampil + label folder, leave hilang
+await test('v2.7.1 Overlay drop: enter tampil (label folder), leave hilang', async () => {
+  await T.osDropEnter(['/tmp/dropfolder']);
+  const ov = document.getElementById('os-drop-overlay');
+  assert.ok(!ov.classList.contains('hidden'), 'overlay tidak tampil saat drag masuk');
+  assert.strictEqual(document.getElementById('os-drop-label').textContent, 'Drop folder to open', 'label overlay bukan folder: ' + document.getElementById('os-drop-label').textContent);
+  T.osDropLeave();
+  assert.ok(ov.classList.contains('hidden'), 'overlay tidak hilang setelah drag pergi');
+});
+
+// 33) v2.7.1 OS drop di atas panel AI -> diabaikan (lampiran chat yang urus)
+await test('v2.7.1 OS drop di atas panel AI: diabaikan', async () => {
+  const panel = document.getElementById('panel-ai');
+  const orig = panel.getBoundingClientRect;
+  panel.getBoundingClientRect = () => ({ left: 0, top: 0, right: 500, bottom: 500, width: 500, height: 500 });
+  const before = T.tabs.length;
+  await T.handleOsDrop(['/tmp/dropfolder/README.md'], [100, 100]);
+  assert.strictEqual(T.tabs.length, before, 'file di atas panel AI malah dibuka sebagai tab');
+  panel.getBoundingClientRect = orig;
+});
+
+// 34) v2.7.1 Discord OFF -> tidak ada update RPC yang aktif
+await test('v2.7.1 Discord OFF: tidak ada update RPC aktif', async () => {
+  T.setTestDiscord(false, '');
+  discordCalls.length = 0;
+  await T.updateDiscordPresence();
+  assert.ok(!discordCalls.some((c) => c.enabled === true), 'RPC aktif padahal toggle OFF');
+});
+
+// 35) v2.7.1 Discord ON + ganti file -> update presence detail file/project benar
+await test('v2.7.1 Discord ON: update presence "Editing main.py" + "di test"', async () => {
+  T.setTestDiscord(true, '123456789');
+  T.setTestRootFolder('/tmp/test');
+  discordCalls.length = 0;
+  T.openTestTab('main.py', 'print(1)');
+  await tick();
+  assert.ok(discordCalls.length >= 1, 'discord_rpc_update tidak dipanggil');
+  const last = discordCalls[discordCalls.length - 1];
+  assert.strictEqual(last.enabled, true, 'enabled bukan true');
+  assert.strictEqual(last.clientId, '123456789', 'clientId tidak diteruskan');
+  assert.strictEqual(last.details, 'Editing main.py', 'details salah: ' + last.details);
+  assert.strictEqual(last.state, 'di test', 'state salah: ' + last.state);
+  assert.ok(typeof last.start === 'number' && last.start > 0, 'start timestamp tidak ada');
+  T.setTestDiscord(false, '');
+});
+
 console.log(`\n${passed} tes lolos${process.exitCode ? ' (ADA YANG GAGAL)' : ''}`);
+// main.js memasang setInterval (retry Discord RPC 60 dtk) — tanpa ini
+// proses Node tidak pernah keluar sendiri setelah tes selesai.
+await new Promise((r) => setTimeout(r, 50));
+process.exit(process.exitCode ? 1 : 0);

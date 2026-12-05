@@ -1,5 +1,26 @@
 # Changelog LuminaCode
 
+## v2.7.1.12.2026 (2026-12-05)
+
+Drag & Drop dari File Explorer Windows (ala VS Code) + Discord Rich Presence.
+
+### Drag & Drop dari File Explorer
+- **Drop folder dari Explorer → buka sebagai workspace**: drag folder dari Windows File Explorer ke jendela LuminaCode (area mana pun, terutama kolom editor) → folder itu dibuka sebagai folder project (tree Explorer terisi, judul jendela berubah, Recent bertambah, terminal cwd pindah kalau ada terminal aktif) — sama seperti Open Folder, tanpa dialog.
+- **Drop file dari Explorer → buka di tab editor**: drag satu file (`.md`, `.py`, `.js`, `.txt`, gambar, video, dll.) ke kolom editor → file dibuka di tab baru (memakai jalur buka file yang sudah ada, termasuk preview gambar/video). Drop beberapa file sekaligus → semuanya dibuka sebagai tab (maks 10).
+- **Overlay ala VS Code**: saat drag dari luar masuk ke jendela, muncul overlay "Drop folder to open" / "Drop files to open" di kolom editor; hilang saat drag pergi / setelah drop.
+- **Tidak merusak yang sudah ada**: drag file dari Explorer panel LuminaCode sendiri tetap jalan; drop file di atas panel AI tetap melampirkan file ke chat (bukan membuka tab).
+- **Implementasi**: event drag-drop Tauri di Rust (`on_drag_drop_event` → `os-drag-*` ke frontend) + command baru `stat_path` (bedakan folder vs file). Path dengan spasi/karakter khusus jalan; hanya path lokal yang diterima.
+
+### Discord Rich Presence
+- **Status Discord saat ngoding**: "Editing main.py" + "di VulnHunter" + waktu mulai sesi (elapsed), update saat ganti file aktif / ganti folder project.
+- **Toggle ON/OFF di Settings (default OFF)**, tersimpan lokal. Saat OFF atau Discord desktop tidak jalan, RPC mati diam-diam tanpa error/crash (tidak ada popup).
+- **Client ID**: kolom "Discord Client ID" di Settings (kosong secara default) + petunjuk cara membuatnya (discord.com/developers → New Application → copy Application ID → paste → nyalakan toggle). Kalau Client ID kosong, RPC tidak aktif (tampil hint, bukan error). Client ID TIDAK di-hardcode dan tidak ditulis di log/CHANGELOG.
+- **Ringan**: crate `discord-rich-presence` lewat IPC lokal; satu thread worker + throttle connect 10 detik; kalau Discord tidak ada, tidak ada overhead.
+
+### Tes
+- 35 tes jsdom lolos (29 lama + 6 baru v2.7.1): drop folder → workspace, drop file → tab, overlay muncul/hilang + label folder, drop di atas panel AI diabaikan, Discord OFF → tidak ada update aktif, Discord ON + ganti file → detail/state presence benar.
+
+
 ## v2.7.12.2026 (2026-12-05)
 
 AI jadi **Agent coding ala opencode** — bisa melihat folder, membaca file, mengubah file (lewat diff Accept/Reject yang sudah ada), dan menjalankan perintah terminal dengan izin user. Plus perbaikan regresi terminal (terminal tidak bisa kebuka lagi setelah v2.6.1).

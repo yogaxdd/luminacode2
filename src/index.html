@@ -177,6 +177,11 @@ setTimeout(function () {
           <div class="hint">IntelliSense jalan sepenuhnya di dalam Monaco — tanpa language server terpisah, jadi tetap ringan. Matikan kalau mau editor paling hemat RAM.</div>
           <h3>AI Agent</h3>
           <label class="chk"><input type="checkbox" id="set-autoallow-readonly" checked> Auto-izinkan perintah baca saja (Agent Mode: ls/dir, cat/type, git status/log/diff jalan tanpa konfirmasi; perintah lain + perintah berbahaya selalu minta izin)</label>
+          <h3>Discord Rich Presence</h3>
+          <label class="chk"><input type="checkbox" id="set-discord-rpc"> Discord Rich Presence (tampilkan aktivitas ngoding di Discord: "Editing main.py" + "di VulnHunter")</label>
+          <label>Discord Client ID</label>
+          <input id="set-discord-clientid" type="text" placeholder="Application ID dari Discord Developer Portal" spellcheck="false">
+          <div class="hint">Cara membuat: buka <code>discord.com/developers</code> → Applications → New Application → beri nama → copy <b>Application ID</b> → paste di sini → nyalakan toggle di atas. Client ID kosong = RPC tidak aktif (bukan error). Kalau Discord desktop tidak jalan, RPC mati diam-diam tanpa error.</div>
           <label>Ukuran font</label>
           <select id="set-fontsize"><option>12</option><option selected>14</option><option>16</option><option>18</option></select>
           <button id="btn-save-settings">Simpan Settings</button>
@@ -191,6 +196,11 @@ setTimeout(function () {
       <div id="breadcrumbs"><span id="crumbs">No file opened</span><span class="spacer"></span><button id="btn-md-preview" class="crumb-btn hidden" title="Open Preview to the Side"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button><button id="btn-split" class="crumb-btn" title="Split Editor Right (Ctrl+\)"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="5.5" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="2.5" width="5.5" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button><button id="btn-toggle-secondary" class="crumb-btn" title="Toggle Secondary Side Bar"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.6 4.9 4.9 1.6-4.9 1.6L8 14.5l-1.6-4.9-4.9-1.6 4.9-1.6z" fill="currentColor"/></svg></button></div>
       <div id="editor-wrap">
         <div id="editor"></div>
+        <!-- v2.7.1: overlay drag & drop dari File Explorer (OS) — muncul
+             saat file/folder di-drag dari luar ke jendela, hilang saat
+             drag pergi / setelah drop. pointer-events:none supaya tidak
+             menghalangi drop. -->
+        <div id="os-drop-overlay" class="hidden"><div class="os-drop-box"><span id="os-drop-label">Drop files to open</span></div></div>
         <div id="editor-empty">
           <button id="btn-welcome-close" class="welcome-close" title="Tutup Welcome">×</button>
           <!-- Empty state ala Antigravity (v2.6): logo di tengah, nama di

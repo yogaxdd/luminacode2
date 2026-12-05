@@ -1,15 +1,15 @@
-# LuminaCode v2.7.12.2026
+# LuminaCode v2.7.1.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.7.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.7.12+2026` karena Cargo (semver) menolak
-`2.5.12.2026` (empat komponen) — build metadata `+2026` adalah cara
+**Versi tampil: `2.7.1.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.7.1+2026` karena Cargo (semver) menolak
+`2.7.1.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
-welcome page, About) yang tampil tetap `2.7.12.2026` persis seperti
+welcome page, About) yang tampil tetap `2.7.1.12.2026` persis seperti
 yang diminta.
 
 **Referensi tampilan: [vscode.dev](https://vscode.dev)** (VS Code for the
@@ -37,7 +37,7 @@ Jangan campur file ke repo itu.
 Tes jsdom di `tests/` membuktikan perbaikan bug v2.6 tanpa butuh Windows:
 
 ```
-cd tests && npm install && node run-tests.mjs   # 29 tes
+cd tests && npm install && node run-tests.mjs   # 35 tes
 ```
 
 Mencakup: Markdown AI ke-render (marked asli + fallback bawaan),
@@ -46,6 +46,14 @@ diff, empty state, Conversations, lampiran, Quick Open, **Agent Mode
 (tree folder, loop READ, traversal ditolak, toggle OFF), RUN terminal
 (klasifikasi, auto-allow, konfirmasi berbahaya), dan regresi terminal
 (event hilang, Ctrl+`, term_start gagal)**.
+
+## Yang baru di v2.7.1.12.2026
+
+Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
+
+- **Drag & Drop dari File Explorer (Windows)**: drag folder dari Explorer ke LuminaCode = folder itu dibuka sebagai workspace; drag file (mis. `.md`, `.py`, `.js`) ke kolom editor = file dibuka di tab baru (termasuk preview gambar/video). Overlay "Drop folder/files to open" muncul saat drag masuk jendela. Drop di atas panel AI tetap melampirkan file ke chat (tidak rusak).
+- **Discord Rich Presence**: status Discord menampilkan "Editing main.py" + "di VulnHunter" + waktu mulai sesi. Toggle ON/OFF di Settings (default OFF) + kolom Discord Client ID (dibuat di discord.com/developers → New Application → copy Application ID). Kalau Client ID kosong atau Discord tidak jalan, RPC mati diam-diam tanpa error.
+- AI Agent v2.7 tetap ada (tree folder, loop READ, RUN terminal dengan izin).
 
 ## Yang baru di v2.7.12.2026
 
@@ -87,7 +95,7 @@ Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
 
 ## Instalasi (Windows 11)
 
-1. Download `LuminaCode-v2.7.12.2026-windows-portable.zip` dari
+1. Download `LuminaCode-v2.7.1.12.2026-windows-portable.zip` dari
    [Releases](../../releases) (atau dari artifact CI).
 2. Ekstrak, jalankan `LuminaCode.exe` — tanpa install, tanpa admin.
 3. Syarat: WebView2 (sudah bawaan Windows 11).

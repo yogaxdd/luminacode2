@@ -14,6 +14,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
 use tauri::Manager;
+// v2.7.1: Discord Rich Presence (IPC lokal ke Discord desktop) + event
+// drag & drop OS (file/folder dari File Explorer).
+use discord_rich_presence::{
+    activity::{Activity, Timestamps},
+    DiscordIpc, DiscordIpcClient,
+};
+use tauri::DragDropEvent;
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Serialize)]
@@ -62,6 +69,26 @@ fn list_dir(path: String) -> Result<Vec<DirEntry>, String> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(out)
+}
+
+/// Jenis satu path (dipakai drag & drop OS): folder atau file.
+/// Gagal kalau path tidak ada / tidak bisa dibaca.
+#[derive(Debug, Serialize)]
+struct PathKind {
+    is_dir: bool,
+    is_file: bool,
+}
+
+#[tauri::command]
+fn stat_path(path: String) -> Result<PathKind, String> {
+    if path.trim().is_empty() {
+        return Err("Path kosong.".to_string());
+    }
+    let md = fs::metadata(&path).map_err(|e| format!("Path tidak ditemukan: {path} ({e})"))?;
+    Ok(PathKind {
+        is_dir: md.is_dir(),
+        is_file: md.is_file(),
+    })
 }
 
 /// Baca file sebagai teks UTF-8. File biner ditolak dengan pesan jelas
@@ -1676,11 +1703,206 @@ fn live_preview_status() -> Result<LivePreviewStatus, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v2.7.1 — Discord Rich Presence (IPC lokal ke Discord desktop).
+// Arsitektur: satu thread worker yang MEMILIKI DiscordIpcClient (client
+// tidak pernah dikirim antar-thread, jadi tidak ada masalah Send/Sync).
+// Frontend memanggil command `discord_rpc_update` tiap ganti file/folder;
+// command hanya mengirim pesan lewat channel (tidak pernah block).
+// Kalau Discord tidak jalan / Client ID kosong: connect gagal diam-diam,
+// tidak ada popup error, tidak ada overhead (percobaan connect di-throttle
+// 10 detik). Client ID TIDAK PERNAH di-hardcode — diisi user di Settings.
+// ---------------------------------------------------------------------------
+enum DiscordMsg {
+    Update {
+        enabled: bool,
+        client_id: String,
+        details: String,
+        state: String,
+        start: u64,
+    },
+}
+
+static DISCORD_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<DiscordMsg>>>> =
+    OnceLock::new();
+
+fn discord_sender() -> Option<std::sync::mpsc::Sender<DiscordMsg>> {
+    let cell = DISCORD_TX.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().ok()?;
+    if guard.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel::<DiscordMsg>();
+        std::thread::spawn(move || discord_worker(rx));
+        *guard = Some(tx.clone());
+        return Some(tx);
+    }
+    guard.clone()
+}
+
+fn discord_worker(rx: std::sync::mpsc::Receiver<DiscordMsg>) {
+    let mut client: Option<DiscordIpcClient> = None;
+    let mut client_id = String::new();
+    let mut last_attempt = std::time::Instant::now() - Duration::from_secs(60);
+    while let Ok(msg) = rx.recv() {
+        // Gabungkan pesan yang menumpuk — hanya yang terbaru yang dipakai.
+        let mut msg = msg;
+        while let Ok(m) = rx.try_recv() {
+            msg = m;
+        }
+        let DiscordMsg::Update {
+            enabled,
+            client_id: cid,
+            details,
+            state,
+            start,
+        } = msg;
+        let cid = cid.trim().to_string();
+        if !enabled || cid.is_empty() {
+            if let Some(mut c) = client.take() {
+                let _ = c.clear_activity();
+                let _ = c.close();
+            }
+            client_id.clear();
+            continue;
+        }
+        if client.is_none() {
+            // Discord mungkin belum jalan — throttle percobaan connect
+            // (kecuali Client ID baru saja diganti, langsung coba).
+            if cid == client_id && last_attempt.elapsed() < Duration::from_secs(10) {
+                continue;
+            }
+            last_attempt = std::time::Instant::now();
+            client_id = cid.clone();
+            match DiscordIpcClient::new(&cid) {
+                Ok(mut c) => {
+                    if c.connect().is_ok() {
+                        client = Some(c);
+                    }
+                }
+                Err(_) => { /* Client ID tidak valid — diam saja */ }
+            }
+        } else if cid != client_id {
+            // Client ID diganti saat sudah terhubung — reconnect.
+            if let Some(mut c) = client.take() {
+                let _ = c.close();
+            }
+            client_id = cid.clone();
+            last_attempt = std::time::Instant::now();
+            if let Ok(mut c) = DiscordIpcClient::new(&cid) {
+                if c.connect().is_ok() {
+                    client = Some(c);
+                }
+            }
+        }
+        if let Some(c) = client.as_mut() {
+            let activity = Activity::new()
+                .details(&details)
+                .state(&state)
+                .timestamps(Timestamps::new().start(start as i64));
+            if c.set_activity(activity).is_err() {
+                // Koneksi putus (Discord ditutup) — buang client, coba
+                // lagi di update berikutnya (throttle 10 detik).
+                if let Some(mut c) = client.take() {
+                    let _ = c.close();
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn discord_rpc_update(
+    enabled: bool,
+    client_id: String,
+    details: String,
+    state: String,
+    start: u64,
+) -> Result<(), String> {
+    if let Some(tx) = discord_sender() {
+        let _ = tx.send(DiscordMsg::Update {
+            enabled,
+            client_id,
+            details,
+            state,
+            start,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// v2.7.1 — Drag & Drop dari File Explorer Windows (OS).
+// Tauri 2: `on_drag_drop_event` di jendela main menerima event OS
+// (Enter/Over/Drop/Leave) beserta path aslinya — path OS tidak selalu
+// tersedia lewat DOM `dataTransfer`, jadi jalur Rust inilah yang dipakai.
+// Event diteruskan ke frontend sebagai `os-drag-*` (bukan `tauri://`
+// bawaan, supaya tidak ada handler ganda).
+// ---------------------------------------------------------------------------
+#[derive(Debug, Clone, Serialize)]
+struct OsDragPayload {
+    paths: Vec<String>,
+    position: Option<[i32; 2]>,
+}
+
+fn os_drag_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                let w = win.clone();
+                win.on_drag_drop_event(move |event| {
+                    match event {
+                        DragDropEvent::Enter { paths, position } => {
+                            let _ = w.emit(
+                                "os-drag-enter",
+                                OsDragPayload {
+                                    paths: os_drag_paths(&paths),
+                                    position: Some([position.x, position.y]),
+                                },
+                            );
+                        }
+                        DragDropEvent::Over { position } => {
+                            let _ = w.emit(
+                                "os-drag-over",
+                                OsDragPayload {
+                                    paths: vec![],
+                                    position: Some([position.x, position.y]),
+                                },
+                            );
+                        }
+                        DragDropEvent::Drop { paths, position } => {
+                            let _ = w.emit(
+                                "os-drag-drop",
+                                OsDragPayload {
+                                    paths: os_drag_paths(&paths),
+                                    position: Some([position.x, position.y]),
+                                },
+                            );
+                        }
+                        DragDropEvent::Leave => {
+                            let _ = w.emit(
+                                "os-drag-leave",
+                                OsDragPayload {
+                                    paths: vec![],
+                                    position: None,
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             list_dir,
+            stat_path,
+            discord_rpc_update,
             read_text_file,
             write_text_file,
             create_dir,

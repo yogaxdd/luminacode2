@@ -1,6 +1,6 @@
 [package]
 name = "luminacode2"
-version = "2.7.12+2026"
+version = "2.7.1+2026"
 description = "LuminaCode — clone VS Code ringan untuk Windows (Tauri 2 + Rust)"
 authors = ["yogaxdd"]
 edition = "2021"
@@ -24,6 +24,10 @@ portable-pty = "=0.8.1"
 # default-features=false + deflate saja: VSIX selalu pakai DEFLATE, jadi
 # tidak perlu bzip2/zstd (hemat ukuran exe + waktu build).
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# v2.7.1: Discord Rich Presence (IPC lokal ke Discord desktop). Ringan:
+# satu thread worker + IPC pipe; kalau Discord tidak jalan, connect gagal
+# diam-diam tanpa overhead. Client ID diisi user di Settings (bukan di sini).
+discord-rich-presence = "0.2"
 
 [profile.release]
 lto = true

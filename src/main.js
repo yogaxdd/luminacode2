@@ -1,4 +1,4 @@
-/* LuminaCode 2.7.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+/* LuminaCode 2.7.1.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
    Referensi tampilan: vscode.dev (VS Code for the Web, tema default
    Dark Modern) + source microsoft/vscode (commit 7362e1a) — dipakai
    sebagai REFERENSI UI saja (layout, ukuran, warna, ikon, label),
@@ -34,6 +34,7 @@ const settings = Object.assign({
   baseUrl: '', apiKey: '', model: DEFAULT_MODEL,
   wordWrap: true, minimap: true, fontSize: 14, theme: 'dark-modern',
   autoSave: false, intellisense: true, autoAllowReadOnly: true,
+  discordRpc: false, discordClientId: '',
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 if (!GPT_MODELS.some((m) => m.id === settings.model)) settings.model = DEFAULT_MODEL;
 function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
@@ -1248,6 +1249,9 @@ function renderStatus() {
   const title = (t ? t.name + (t.dirty ? ' ●' : '') + ' — ' : '') + (rootFolder ? fileName(rootFolder) + ' — ' : '') + 'LuminaCode';
   document.title = title;
   const wt = $('window-title'); if (wt) wt.textContent = title;
+  // v2.7.1: Discord RPC ikut update saat tab/folder berubah (di-dedupe
+  // di dalam updateDiscordPresence, jadi aman dipanggil sesering ini).
+  updateDiscordPresence();
 }
 // Panel Problems: daftar marker Monaco file aktif (klik = lompat ke baris).
 function renderProblems() {
@@ -1374,6 +1378,7 @@ async function setRootFolder(path) {
   $('explorer-empty').classList.add('hidden');
   const tree = $('tree'); tree.innerHTML = '';
   await loadTree(tree, path, 0);
+  updateDiscordPresence();
 }
 async function openFolderFlow() {
   // Buka folder HARUS pakai dialog native (pick_folder) — jangan pernah
@@ -2130,6 +2135,8 @@ function syncSettingsForm() {
   $('set-autosave').checked = settings.autoSave;
   $('set-intellisense').checked = settings.intellisense;
   $('set-autoallow-readonly').checked = settings.autoAllowReadOnly !== false;
+  $('set-discord-rpc').checked = !!settings.discordRpc;
+  $('set-discord-clientid').value = settings.discordClientId || '';
   // Zoom bisa menghasilkan ukuran di luar opsi 12/14/16/18 — tambahkan
   // opsi dinamis supaya select selalu menampilkan ukuran aktif.
   const fsSel = $('set-fontsize');
@@ -2159,9 +2166,12 @@ function readSettingsForm() {
   settings.autoSave = $('set-autosave').checked;
   settings.intellisense = $('set-intellisense').checked;
   settings.autoAllowReadOnly = $('set-autoallow-readonly').checked;
+  settings.discordRpc = $('set-discord-rpc').checked;
+  settings.discordClientId = $('set-discord-clientid').value.trim();
   settings.fontSize = parseInt($('set-fontsize').value, 10) || 14;
   settings.theme = $('set-theme').value;
   saveSettings(); applyTheme(settings.theme); applyIntelliSenseSetting();
+  updateDiscordPresence();
 }
 // ---------- Model picker v2.6 (ganti BUG #2) ----------
 // Dulu: <select> native di panel AI — di Windows tampil putih/jelek dan
@@ -2891,6 +2901,106 @@ function wireAiDrop() {
       addAttachment({ name: f.name, content: text != null ? text : ('[file biner: ' + f.name + ', ' + f.size + ' byte]') });
     }
   });
+}
+
+// ---------- v2.7.1: Drag & Drop dari File Explorer Windows (OS) ----------
+// File/folder dari OS TIDAK datang lewat HTML5 drop biasa — path OS tidak
+// selalu tersedia dari DOM `dataTransfer` di WebView Tauri. Jalur yang
+// dipakai: event drag-drop Tauri di Rust (`on_drag_drop_event`) diteruskan
+// ke frontend sebagai `os-drag-*` (lihat main.rs). Drop folder = buka
+// sebagai workspace (ala VS Code), drop file = buka di tab editor.
+// Drop di atas panel AI DIBIARKAN ke handler panel AI (lampiran chat) —
+// handler ini mengabaikannya berdasarkan posisi drop.
+let osDragPaths = [];
+function showOsDropOverlay(label) {
+  const ov = $('os-drop-overlay'); if (!ov) return;
+  const lb = $('os-drop-label'); if (lb) lb.textContent = label || 'Drop files to open';
+  ov.classList.remove('hidden');
+}
+function hideOsDropOverlay() {
+  const ov = $('os-drop-overlay'); if (ov) ov.classList.add('hidden');
+}
+function isPointInAiPanel(xCss, yCss) {
+  const p = $('panel-ai'); if (!p) return false;
+  const r = p.getBoundingClientRect();
+  if (!r.width || !r.height) return false;
+  return xCss >= r.left && xCss <= r.right && yCss >= r.top && yCss <= r.bottom;
+}
+async function handleOsDrop(paths, position) {
+  hideOsDropOverlay();
+  if (!paths || !paths.length) return;
+  // Posisi dari Rust adalah physical pixel — ubah ke CSS px.
+  if (position && isPointInAiPanel(position[0] / (window.devicePixelRatio || 1), position[1] / (window.devicePixelRatio || 1))) return;
+  const clean = [...new Set(paths.filter((p) => typeof p === 'string' && p.trim()))].slice(0, 10);
+  if (!clean.length) return;
+  let openedFolder = null;
+  for (const p of clean) {
+    let kind = null;
+    try { kind = await invoke('stat_path', { path: p }); }
+    catch (e) { logOutput('Drop: path tidak bisa dibaca — ' + p + ' (' + e + ')'); continue; }
+    if (kind && kind.is_dir) {
+      if (!openedFolder) {
+        openedFolder = p;
+        await setRootFolder(p);
+        logOutput('Folder dibuka dari drag & drop: ' + p);
+      } else {
+        logOutput('Drop: folder tambahan diabaikan (satu workspace aktif) — ' + p);
+      }
+    } else {
+      await openFile(p);
+    }
+  }
+}
+async function osDropEnter(paths) {
+  osDragPaths = paths || [];
+  showOsDropOverlay('Drop files to open');
+  // Perbarui label kalau yang di-drag ternyata folder.
+  if (osDragPaths.length) {
+    try {
+      const k = await invoke('stat_path', { path: osDragPaths[0] });
+      if (k && k.is_dir) showOsDropOverlay('Drop folder to open');
+    } catch (e) { /* label tetap "files" */ }
+  }
+}
+function osDropLeave() { osDragPaths = []; hideOsDropOverlay(); }
+function wireOsDragDrop() {
+  const ev = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
+  if (!ev) { logOutput('Drag & drop OS tidak tersedia (__TAURI__.event tidak ada).'); return; }
+  ev('os-drag-enter', (e) => { const p = (e && e.payload) || {}; osDropEnter(p.paths || []); });
+  ev('os-drag-over', () => { /* overlay tetap tampil selama di atas jendela */ });
+  ev('os-drag-drop', (e) => { const p = (e && e.payload) || {}; handleOsDrop(p.paths || [], p.position || null); });
+  ev('os-drag-leave', () => osDropLeave());
+  // Pengaman: cegah WebView menavigasi kalau ada file yang di-drop dan
+  // event Rust tidak jalan. Hanya preventDefault — handler panel AI
+  // (lampiran chat) tetap menerima event drop-nya sendiri.
+  window.addEventListener('dragover', (e) => { e.preventDefault(); });
+  window.addEventListener('drop', (e) => { e.preventDefault(); });
+}
+
+// ---------- v2.7.1: Discord Rich Presence ----------
+// Status Discord: "Editing main.py" + "di VulnHunter" + waktu mulai sesi.
+// Toggle OFF (default) atau Client ID kosong = RPC mati diam-diam, tanpa
+// error/popup kalau Discord tidak terinstall/tidak jalan. Semua logika
+// IPC ada di Rust (command `discord_rpc_update`); di sini hanya
+// menghitung detail/state dan memanggil command saat ada perubahan
+// (dedupe supaya tidak spam invoke tiap renderStatus).
+const discordSessionStart = Math.floor(Date.now() / 1000);
+let discordLastSent = '';
+async function updateDiscordPresence() {
+  const enabled = !!settings.discordRpc;
+  const clientId = (settings.discordClientId || '').trim();
+  const t = activeTab();
+  const folder = rootFolder ? fileName(rootFolder) : '';
+  const details = t ? ('Editing ' + t.name) : (folder ? ('Browsing ' + folder) : 'Idle');
+  const state = folder ? ('di ' + folder) : 'LuminaCode';
+  const payload = JSON.stringify({ enabled, clientId, details, state, start: discordSessionStart });
+  if (payload === discordLastSent) return;
+  discordLastSent = payload;
+  try {
+    await invoke('discord_rpc_update', { enabled, clientId, details, state, start: discordSessionStart });
+  } catch (e) {
+    // RPC mati diam-diam — Discord tidak jalan / IPC gagal. Bukan error app.
+  }
 }
 
 // ---------- @ mention + / perintah v2.6 ----------
@@ -3893,7 +4003,7 @@ document.addEventListener('keydown', (e) => {
 // v2.6.1 (BUG 1): seluruh init dibungkus try/catch — kalau ada yang
 // throw saat startup, tampilkan overlay error (bukan layar putih diam).
 // Flag __LUMINA_BOOTED__ dimatikan oleh boot-watchdog di index.html.
-const APP_VERSION = '2.7.12.2026';
+const APP_VERSION = '2.7.1.12.2026';
 try {
 document.documentElement.dataset.theme = settings.theme;
 $('welcome-version').textContent = APP_VERSION;
@@ -3911,6 +4021,17 @@ updateLiveStatus();
 const termSel = $('term-shell'); if (termSel) termSel.value = termShell;
 updateAiGreeting();
 wireAiDrop();
+wireOsDragDrop();
+updateDiscordPresence();
+// v2.7.1: coba sambung ulang Discord tiap 60 detik kalau RPC nyala tapi
+// Discord baru saja dibuka setelah LuminaCode (dedupe di Rust: connect
+// di-throttle 10 detik, jadi interval ini murah).
+setInterval(() => {
+  if (settings.discordRpc && (settings.discordClientId || '').trim()) {
+    discordLastSent = '';
+    updateDiscordPresence();
+  }
+}, 60000);
 // v2.6: marked.js di-load EAGER + di-probe saat startup (bug #1) —
 // hasilnya dicatat di Output supaya ketahuan kalau renderer fallback.
 loadMarked().then(() => {
@@ -3969,6 +4090,15 @@ window.__lcTest = {
   get workspaceFolders() { return workspaceFolders; },
   get rootFolder() { return rootFolder; },
   get chatHistory() { return chatHistory; },
+  // v2.7.1: export untuk tes Drag & Drop OS + Discord RPC.
+  handleOsDrop, osDropEnter, osDropLeave, showOsDropOverlay, hideOsDropOverlay,
+  updateDiscordPresence,
+  get discordSessionStart() { return discordSessionStart; },
+  setTestDiscord(enabled, clientId) {
+    settings.discordRpc = !!enabled;
+    settings.discordClientId = clientId || '';
+    discordLastSent = '';
+  },
   winCmd, closeWindowApp,
   // Pasang Monaco tiruan untuk tes (tanpa CDN): {editor, monacoReady}.
   setMonacoMock(ed, mon) {
