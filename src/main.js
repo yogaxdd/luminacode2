@@ -1,4 +1,4 @@
-/* LuminaCode 2.6.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+/* LuminaCode 2.7.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
    Referensi tampilan: vscode.dev (VS Code for the Web, tema default
    Dark Modern) + source microsoft/vscode (commit 7362e1a) — dipakai
    sebagai REFERENSI UI saja (layout, ukuran, warna, ikon, label),
@@ -33,7 +33,7 @@ function modelName(id) { const m = GPT_MODELS.find((x) => x.id === id); return m
 const settings = Object.assign({
   baseUrl: '', apiKey: '', model: DEFAULT_MODEL,
   wordWrap: true, minimap: true, fontSize: 14, theme: 'dark-modern',
-  autoSave: false, intellisense: true,
+  autoSave: false, intellisense: true, autoAllowReadOnly: true,
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 if (!GPT_MODELS.some((m) => m.id === settings.model)) settings.model = DEFAULT_MODEL;
 function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
@@ -155,6 +155,11 @@ let gitState = null; // {branch, branches, changed, ahead, behind, git_available
 // terminal kedua (split) di `splitTermId`. Profil default di termShell.
 let terminals = []; // {id, name, shell, color, xterm, wrap, alive}
 let activeTermId = null, splitTermId = null, termUnlisten = null, termExited = false;
+// v2.7 (regresi terminal): termEventMissing = event API Tauri tidak
+// tersedia (listener tidak terdaftar — terminal mati tanpa pesan);
+// termCapture = penangkap output untuk [RUN: ...] agent.
+let termEventMissing = false;
+let termCapture = null; // {termId, sentinel, buf, finish}
 let xtermLoading = null;
 // `xterm` = instance xterm terminal AKTIF (alias, supaya kode lama yang
 // memakai `xterm` tetap jalan). Terminal aktif diganti → alias ikut diganti.
@@ -167,6 +172,7 @@ let chats = []; // {id, title, pinned, archived, createdAt, messages:[{role,cont
 let activeChatId = null;
 let aiAttachments = []; // {name, path?, content?, size?}
 let workspaceFiles = []; // {path, name} — hasil scan workspace (cap 300)
+let workspaceFolders = []; // v2.7: {path, name} — folder hasil scan (untuk @folder)
 let workspaceScanAt = 0;
 let customThemes = {}; // id -> {label, cssVars, monaco} (dari theme pack Open VSX)
 try { customThemes = JSON.parse(localStorage.getItem('luminacode.customThemes') || '{}') || {}; } catch (e) { customThemes = {}; }
@@ -1407,7 +1413,14 @@ function toggleBottomPanel() {
   const p = $('bottom-panel');
   const willShow = p.classList.contains('hidden');
   p.classList.toggle('hidden', !willShow);
-  if (willShow) { showBottomTab('terminal'); ensureTerminal(); }
+  if (willShow) {
+    showBottomTab('terminal');
+    updateTermStatus('Membuka terminal (' + shellLabel(termShell) + ')...');
+    ensureTerminal().catch((e) => {
+      updateTermStatus('Gagal buka terminal: ' + (e && e.message ? e.message : e));
+      logOutput('Terminal: gagal buka — ' + e);
+    });
+  }
 }
 // Format Document: formatter BAWAAN Monaco per bahasa (JS/TS/JSON/CSS/HTML
 // via language service Monaco). Bukan formatter buatan sendiri.
@@ -2116,6 +2129,7 @@ function syncSettingsForm() {
   $('set-minimap').checked = settings.minimap;
   $('set-autosave').checked = settings.autoSave;
   $('set-intellisense').checked = settings.intellisense;
+  $('set-autoallow-readonly').checked = settings.autoAllowReadOnly !== false;
   // Zoom bisa menghasilkan ukuran di luar opsi 12/14/16/18 — tambahkan
   // opsi dinamis supaya select selalu menampilkan ukuran aktif.
   const fsSel = $('set-fontsize');
@@ -2144,6 +2158,7 @@ function readSettingsForm() {
   settings.minimap = $('set-minimap').checked;
   settings.autoSave = $('set-autosave').checked;
   settings.intellisense = $('set-intellisense').checked;
+  settings.autoAllowReadOnly = $('set-autoallow-readonly').checked;
   settings.fontSize = parseInt($('set-fontsize').value, 10) || 14;
   settings.theme = $('set-theme').value;
   saveSettings(); applyTheme(settings.theme); applyIntelliSenseSetting();
@@ -2321,6 +2336,13 @@ function hideThinking() {
   if (aiThinkingEl) { aiThinkingEl.remove(); aiThinkingEl = null; }
   if (aiPrevStatus) { $('ai-status').textContent = aiPrevStatus; aiPrevStatus = ''; }
 }
+// v2.7: ubah label bubble "Berpikir..." selama Agent Mode bekerja
+// (mis. "Membaca modules/recon.py...") supaya user tahu AI sedang
+// membaca file, bukan diam.
+function setThinkingLabel(text) {
+  if (aiThinkingEl) { const l = aiThinkingEl.querySelector('.thinking-label'); if (l) l.textContent = text; }
+  const st = $('ai-status'); if (st) st.textContent = text;
+}
 function trimChatHistory() {
   // RAM: history AI yang dikirim ke 9router dibatasi 20 pesan terakhir.
   // Tanpa batas, chat panjang = memori + token membengkak tanpa henti.
@@ -2349,6 +2371,230 @@ function computeLineDiff(oldText, newText) {
   return out;
 }
 let aiBusy = false, aiGen = 0; // aiBusy: cegah kirim ganda; aiGen: buang jawaban basi kalau chat di-reset saat menunggu
+
+// ---------- AI Agent v2.7 — AI bisa LIHAT folder + baca file ----------
+// Masalah yang diperbaiki: user tanya "ini folder isinya apa aja?" dan
+// AI menjawab "kirim tangkapan layar / salin hasil ls -la". AI di dalam
+// editor harus bisa melihat folder yang sedang dibuka — tanpa user
+// copy-paste listing manual. Dua mekanisme:
+//   (1) Struktur folder dikirim otomatis sebagai konteks (system prompt).
+//   (2) Agent Mode: AI boleh meminta isi file lewat blok [READ: path],
+//       app membacakannya lewat command Rust yang sudah ada, lalu AI
+//       melanjutkan menjawab (loop maks 5 ronde).
+// Semua di frontend + command Rust yang sudah ada (list_dir /
+// read_text_file) — tanpa proses/language server baru, tetap ringan.
+const AGENT_SKIP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'target', '.idea', '.vscode', '.next', 'build', 'out', '.cache', '.svn', '.hg', '.tox', 'coverage', '.pytest_cache']);
+const AGENT_TREE_MAX_ENTRIES = 200;
+const AGENT_TREE_MAX_DEPTH = 4;
+const AGENT_READ_MAX_FILES_PER_ROUND = 5;
+const AGENT_MAX_ROUNDS = 5;
+const AGENT_READ_MAX_BYTES = 100000; // 100 KB per file
+const AGENT_TOTAL_READ_BUDGET = 200000; // 200 KB total isi file per pesan
+const AGENT_READ_RE = /\[READ:\s*([^\]\n]+)\]/g;
+
+// Bangun struktur folder sebagai teks (dipakai konteks AI + @folder).
+// Pakai list_dir yang sudah ada; skip folder sampah; dibatasi entri +
+// kedalaman supaya konteks tidak membengkak.
+async function buildFolderTree(root, opts) {
+  const maxEntries = (opts && opts.maxEntries) || AGENT_TREE_MAX_ENTRIES;
+  const maxDepth = (opts && opts.maxDepth) || AGENT_TREE_MAX_DEPTH;
+  const lines = [];
+  let count = 0, truncated = false;
+  async function walk(dir, prefix, depth) {
+    if (count >= maxEntries || truncated) return;
+    let entries = [];
+    try { entries = await invoke('list_dir', { path: dir }); } catch (e) { return; }
+    for (const en of entries) {
+      if (count >= maxEntries) { truncated = true; return; }
+      if (en.is_dir && AGENT_SKIP_DIRS.has(en.name)) continue;
+      lines.push(prefix + (en.is_dir ? en.name + '/' : en.name));
+      count++;
+      if (en.is_dir && depth < maxDepth) await walk(en.path, prefix + '  ', depth + 1);
+      if (count >= maxEntries) { truncated = true; return; }
+    }
+  }
+  const rootName = (root.split(/[\\/]/).filter(Boolean).pop()) || root;
+  lines.push(rootName + '/');
+  await walk(root, '  ', 0);
+  if (truncated) lines.push('  ... (dipotong, maks ' + maxEntries + ' entri)');
+  return { text: lines.join('\n'), entries: count, truncated };
+}
+
+// Validasi + gabungkan path relatif AI ke folder project.
+// Tolak: path absolut, `..` (keluar project), karakter NUL, tanpa folder.
+// Kembalikan path absolut (atau null kalau ditolak).
+function resolveAgentPath(rel) {
+  if (!rel || typeof rel !== 'string') return null;
+  let p = rel.trim().replace(/^["'`]+|["'`]+$/g, '').trim();
+  if (!p) return null;
+  if (/^[a-zA-Z]:/.test(p) || p.startsWith('/') || p.startsWith('\\') || p.includes('\0')) return null;
+  const parts = p.split(/[\\/]+/).filter((s) => s && s !== '.');
+  if (!parts.length) return null;
+  if (parts.some((s) => s === '..')) return null;
+  if (!rootFolder) return null;
+  return rootFolder.replace(/[\\/]+$/, '') + '/' + parts.join('/');
+}
+
+// Ambil semua blok [READ: path] dari jawaban AI (unik, sesuai urutan).
+function parseReadBlocks(text) {
+  const out = [];
+  AGENT_READ_RE.lastIndex = 0;
+  let m;
+  while ((m = AGENT_READ_RE.exec(text || ''))) {
+    const p = (m[1] || '').trim();
+    if (p && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+// Hapus blok [READ: ...] dari jawaban final — itu protokol internal,
+// bukan isi yang boleh dilihat user.
+function stripReadBlocks(text) {
+  return (text || '').replace(/\[READ:\s*[^\]\n]+\]\n?/g, '').trim();
+}
+
+// System prompt Agent: identitas + konteks folder + protokol READ.
+// Hanya dipakai untuk pesan yang dikirim ke API — TIDAK disimpan ke
+// chatHistory (supaya riwayat chat tersimpan tetap bersih).
+function buildAgentSystemPrompt(treeText, agentOn) {
+  const lines = [];
+  lines.push('Kamu adalah LuminaCode AI, asisten coding di dalam editor LuminaCode. Jawab dalam Bahasa Indonesia, singkat dan langsung ke intinya.');
+  if (rootFolder) {
+    lines.push('Folder project yang sedang dibuka user: ' + rootFolder + '.');
+    if (treeText) {
+      lines.push('Struktur folder project (nama file/folder, indentasi = isi folder):\n```\n' + treeText + '\n```\nGunakan struktur ini untuk menjawab pertanyaan tentang isi project. Perkirakan fungsi tiap file dari namanya dan ekstensinya. JANGAN PERNAH meminta user mengirim tangkapan layar, hasil ls -la, atau dir /a — kamu sudah bisa melihat foldernya.');
+    } else {
+      lines.push('Struktur folder tidak tersedia saat ini.');
+    }
+  } else {
+    lines.push('Tidak ada folder project yang dibuka. Kalau user bertanya tentang isi folder, minta dia membuka folder dulu (Open Folder, Ctrl+K Ctrl+O).');
+  }
+  if (agentOn && rootFolder) {
+    lines.push('MODE AGENT AKTIF: kamu adalah agent coding, bukan sekadar penjawab. Kamu bisa:');
+    lines.push('(1) MEMBACA isi file project — tulis blok persis seperti ini di jawabanmu (satu file per blok, path relatif terhadap folder project, tanpa .. dan tanpa path absolut):\n[READ: modules/recon.py]\nAplikasi akan membacakan isi file itu untukmu dan mengirimkannya kembali, lalu kamu melanjutkan menjawab. Kamu boleh meminta sampai 5 file per jawaban dan sampai 5 ronde baca. Kalau file tidak ada atau tidak bisa dibaca, kamu akan diberi tahu — lanjutkan menjawab dari info yang ada.');
+    lines.push('(2) MENGUBAH file — JANGAN menulis file langsung. Tulis kode baru dalam blok kode biasa dan jelaskan perubahannya; user menerapkan perubahan lewat tombol Apply (preview diff merah/hijau, Accept/Reject per blok) sebelum ditulis ke disk.');
+    lines.push('(3) MENJALANKAN perintah terminal — tulis blok persis seperti ini (satu perintah per blok, maks 3 per jawaban):\n[RUN: git status]\nPerintah dijalankan di terminal project (PowerShell/cmd) dan hasilnya dikirim kembali padamu. Setiap perintah dimintakan izin ke user dulu (tombol Izinkan/Tolak) — KECUALI perintah baca saja (ls, dir, cat, type, git status/log/diff) yang jalan otomatis kalau pengaturannya aktif. Perintah berbahaya (rm, format, dsb.) selalu minta izin dan ditandai merah. Kalau perintah ditolak, kamu diberi tahu — lanjutkan dengan cara lain, jangan meminta perintah yang sama berulang kali.');
+    lines.push('JANGAN menulis blok [READ: ...] atau [RUN: ...] di jawaban final yang dilihat user; blok itu hanya alat kerja internal. Jawaban final harus berupa penjelasan/kode biasa, tanpa blok itu.');
+  }
+  return lines.join('\n');
+}
+
+// ---------- Agent: jalankan perintah terminal [RUN: ...] v2.7 ----------
+// Klasifikasi perintah: 'readonly' (boleh auto-jalan kalau pengaturan
+// autoAllowReadOnly ON), 'confirm' (selalu minta izin), 'danger'
+// (selalu minta izin + ditandai merah). Aturan sengaja ketat: yang
+// tidak dikenal = 'confirm', bukan auto-jalan.
+const AGENT_RUN_MAX_PER_ROUND = 3;
+const AGENT_RUN_TIMEOUT_MS = 30000;
+const AGENT_DANGER_FIRST = new Set(['rm', 'del', 'remove-item', 'format', 'mkfs', 'dd', 'shutdown', 'restart-computer', 'stop-computer', 'reg', 'regedit', 'takeown', 'icacls', 'cipher', 'diskpart', 'bcdedit', 'taskkill', 'rundll32', 'erase', 'rd', 'rmdir']);
+const AGENT_READONLY_FIRST = new Set(['ls', 'dir', 'cat', 'type', 'pwd', 'echo', 'cd', 'whoami', 'hostname', 'get-date', 'get-location', 'get-childitem']);
+const AGENT_READONLY_GIT = new Set(['status', 'log', 'diff', 'branch', 'show', 'ls-files', 'rev-parse', 'remote']);
+function classifyAgentCommand(cmd) {
+  const c = (cmd || '').trim();
+  if (!c) return 'confirm';
+  const lower = c.toLowerCase();
+  // Chaining / pipe / redirect / subshell / variabel = tidak bisa
+  // dipastikan aman dari satu perintah saja → selalu konfirmasi.
+  if (/[;&|>`$()]/.test(c)) return 'confirm';
+  const words = lower.split(/\s+/);
+  const first = words[0] || '';
+  if (AGENT_DANGER_FIRST.has(first)) return 'danger';
+  if (first === 'git') return AGENT_READONLY_GIT.has(words[1] || '') ? 'readonly' : 'confirm';
+  if (AGENT_READONLY_FIRST.has(first)) return 'readonly';
+  if (/(^|\s)(--version|--help|-v)$/.test(c)) return 'readonly';
+  return 'confirm';
+}
+function parseRunBlocks(text) {
+  const out = [];
+  const re = /\[RUN:\s*([^\]\n]+)\]/g;
+  let m;
+  while ((m = re.exec(text || ''))) {
+    const c = (m[1] || '').trim();
+    if (c && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+function stripRunBlocks(text) {
+  return (text || '').replace(/\[RUN:\s*[^\]\n]+\]\n?/g, '').trim();
+}
+// Hapus SEMUA blok protokol agent dari jawaban final yang dilihat user.
+function stripAgentBlocks(text) {
+  return stripRunBlocks(stripReadBlocks(text));
+}
+
+// Dialog konfirmasi perintah agent (ala opencode): muncul sebagai pesan
+// di chat log, loop agent MENUNGGU sampai user klik Izinkan/Tolak.
+// Kembalikan Promise<boolean>.
+function confirmAgentRun(cmd, level) {
+  return new Promise((resolve) => {
+    const log = $('chat-log');
+    const el = document.createElement('div');
+    el.className = 'chat-msg agent-confirm' + (level === 'danger' ? ' danger' : '');
+    const note = level === 'danger'
+      ? 'Perintah BERBAHAYA — bisa menghapus/merusak file atau sistem. Periksa dulu sebelum mengizinkan.'
+      : 'Agent ingin menjalankan perintah ini di terminal:';
+    el.innerHTML = '<div class="agent-confirm-title">' + escapeHtml(note) + '</div>'
+      + '<div class="agent-confirm-cmd"><code>' + escapeHtml(cmd) + '</code></div>'
+      + '<div class="agent-confirm-btns"><button type="button" class="agent-allow">Izinkan</button><button type="button" class="agent-deny">Tolak</button></div>';
+    const done = (ok) => {
+      el.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      const tag = document.createElement('div');
+      tag.className = 'agent-confirm-result';
+      tag.textContent = ok ? 'Diizinkan — perintah dijalankan.' : 'Ditolak — perintah tidak dijalankan.';
+      el.appendChild(tag);
+      log.scrollTop = log.scrollHeight;
+      resolve(ok);
+    };
+    el.querySelector('.agent-allow').onclick = () => done(true);
+    el.querySelector('.agent-deny').onclick = () => done(false);
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+  });
+}
+
+// Penangkap output PTY untuk satu perintah agent: kumpulkan output
+// sampai baris sentinel muncul (atau timeout 30 dtk). Dipicu dari
+// listener term-output di termListen().
+function startTermCapture(termId, sentinel, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => finish(termCapture ? termCapture.buf : '', true), timeoutMs || AGENT_RUN_TIMEOUT_MS);
+    const finish = (output, timedOut) => {
+      if (done) return; done = true;
+      clearTimeout(timer);
+      if (termCapture && termCapture.termId === termId) termCapture = null;
+      resolve({ output, timedOut });
+    };
+    termCapture = { termId, sentinel, buf: '', finish };
+  });
+}
+// Jalankan satu perintah di terminal aktif, tangkap outputnya.
+// Perintah + baris sentinel dikirim sebagai dua baris terpisah (semua
+// shell: PowerShell/cmd/Git Bash mengerti `echo SENTINEL`).
+async function runAgentCommand(cmd) {
+  const t = await ensureTerminal();
+  if (!t) return { ok: false, output: '', error: 'Terminal tidak tersedia — gagal membuka terminal.' };
+  const sentinel = '__LUMINA_AGENT_DONE_' + Math.random().toString(36).slice(2, 10) + '__';
+  const cap = startTermCapture(t.id, sentinel, AGENT_RUN_TIMEOUT_MS);
+  try {
+    await invoke('term_write', { id: t.id, data: cmd + '\r' });
+    await invoke('term_write', { id: t.id, data: 'echo ' + sentinel + '\r' });
+  } catch (e) {
+    return { ok: false, output: '', error: 'Gagal menulis ke terminal: ' + e };
+  }
+  const res = await cap;
+  // Bersihkan gema perintah (baris yang diakhiri perintah itu sendiri)
+  // + baris kosong; potong output raksasa.
+  const lines = (res.output || '').replace(/\r/g, '').split('\n');
+  const cmdTrim = cmd.trim();
+  const cleaned = lines.filter((l) => l.trim() !== '').filter((l) => l.trim() !== cmdTrim && !l.trim().endsWith(cmdTrim));
+  let text = cleaned.join('\n').trim();
+  if (text.length > 20000) text = text.slice(0, 20000) + '\n... [output dipotong, lebih dari 20 KB]';
+  return { ok: true, output: text, timedOut: res.timedOut };
+}
+// Seam tes: kalau di-set (oleh tes jsdom), loop agent memakai fungsi ini
+// sebagai pengganti runAgentCommand.
+let agentRunner = null;
+
 async function sendAi() {
   if (aiBusy) return;
   const input = $('ai-input'); const qRaw = input.value.trim(); if (!qRaw) return;
@@ -2367,15 +2613,21 @@ async function sendAi() {
   if (prefix) q = q.replace(/^\/(explain|fix|test)\s*/, '');
   let full = (prefix || '') + q;
   // Lampiran (chip drag & drop / @) ikut terkirim sebagai konteks.
+  // v2.7: lampiran folder dikirim sebagai struktur tree (bukan isi file).
   for (const a of aiAttachments) {
-    full += '\n\n--- Lampiran: ' + a.name + ' ---\n```\n' + (a.content || '') + '\n```';
+    if (a.kind === 'folder') full += '\n\n--- Folder: ' + a.name + ' ---\nStruktur folder:\n```\n' + (a.content || '') + '\n```';
+    else full += '\n\n--- Lampiran: ' + a.name + ' ---\n```\n' + (a.content || '') + '\n```';
   }
   // @path yang diketik manual (bukan lewat popup) — coba baca filenya.
   const atPaths = [...q.matchAll(/@([\w./\\-]+\.[\w]+)/g)].map((m) => m[1]);
   for (const p of atPaths) {
     if (aiAttachments.some((a) => a.path && a.path.endsWith(p))) continue;
+    // v2.7: path @ relatif terhadap folder project (bukan CWD app);
+    // path di luar project ditolak dan dilewati.
+    const abs = rootFolder ? resolveAgentPath(p) : p;
+    if (!abs) continue;
     try {
-      const c = await invoke('read_text_file', { path: p });
+      const c = await invoke('read_text_file', { path: abs });
       full += '\n\n--- File @' + p + ' ---\n```\n' + c.slice(0, 50000) + '\n```';
     } catch (e) { /* path @ tidak ketemu — abaikan, AI tetap jawab */ }
   }
@@ -2391,13 +2643,97 @@ async function sendAi() {
   showThinking();
   logOutput('AI: tanya ke ' + modelName(settings.model) + ' (' + settings.model + ')');
   try {
-    const answer = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: chatHistory.slice(-10) });
-    if (gen !== aiGen) return; // chat sudah di-reset (+ Baru) selama menunggu — buang jawaban basi
+    // v2.7: konteks folder otomatis + Agent Mode (loop baca file).
+    // System prompt + putaran loop TIDAK masuk chatHistory — yang
+    // disimpan hanya pesan user asli + jawaban final (riwayat bersih).
+    const agentOn = $('ai-agent-mode') ? $('ai-agent-mode').checked : true;
+    const includeTree = $('ai-include-tree') ? $('ai-include-tree').checked : true;
+    let treeText = '';
+    if (rootFolder && includeTree) {
+      try { treeText = (await buildFolderTree(rootFolder)).text; }
+      catch (e) { treeText = ''; logOutput('AI Agent: gagal bangun struktur folder — ' + e); }
+    }
+    const apiMessages = [{ role: 'system', content: buildAgentSystemPrompt(treeText, agentOn) }, ...chatHistory.slice(-10)];
+    let answer = '';
+    let rounds = 0, totalReadBytes = 0;
+    while (true) {
+      setThinkingLabel('Berpikir');
+      answer = await invoke('ai_chat', { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, messages: apiMessages });
+      if (gen !== aiGen) return; // chat sudah di-reset (+ Baru) selama menunggu — buang jawaban basi
+      if (!agentOn) break;
+      const reads = parseReadBlocks(answer);
+      const runs = parseRunBlocks(answer);
+      if (!reads.length && !runs.length) break;
+      rounds++;
+      if (rounds > AGENT_MAX_ROUNDS) { logOutput('AI Agent: batas ' + AGENT_MAX_ROUNDS + ' ronde agent tercapai.'); break; }
+      // Baca file yang diminta (maks 5 per ronde), kirim isinya kembali.
+      const fileMsgs = [];
+      let n = 0;
+      for (const rel of reads) {
+        if (n >= AGENT_READ_MAX_FILES_PER_ROUND) break;
+        n++;
+        const abs = resolveAgentPath(rel);
+        if (!abs) {
+          fileMsgs.push('File "' + rel + '" tidak bisa dibaca: ' + (rootFolder ? 'path harus relatif terhadap folder project (tanpa .. dan tanpa path absolut).' : 'tidak ada folder project yang dibuka.'));
+          continue;
+        }
+        setThinkingLabel('Membaca ' + rel + '...');
+        logOutput('AI Agent: membaca ' + rel);
+        try {
+          const content = await invoke('read_text_file', { path: abs });
+          if (totalReadBytes + content.length > AGENT_TOTAL_READ_BUDGET) {
+            fileMsgs.push('File "' + rel + '" tidak dibaca: batas total konteks file (' + Math.round(AGENT_TOTAL_READ_BUDGET / 1000) + ' KB) sudah tercapai.');
+            continue;
+          }
+          totalReadBytes += content.length;
+          const shown = content.length > AGENT_READ_MAX_BYTES ? content.slice(0, AGENT_READ_MAX_BYTES) + '\n... [dipotong, file lebih dari ' + Math.round(AGENT_READ_MAX_BYTES / 1000) + ' KB]' : content;
+          fileMsgs.push('Isi file ' + rel + ':\n```\n' + shown + '\n```');
+        } catch (e) {
+          fileMsgs.push('File "' + rel + '" tidak bisa dibaca: ' + e);
+        }
+      }
+      // v2.7: [RUN: ...] — setiap perintah dikonfirmasi dulu, kecuali
+      // perintah baca saja (autoAllowReadOnly ON, default ON).
+      const runMsgs = [];
+      let rn = 0;
+      for (const cmd of runs) {
+        if (rn >= AGENT_RUN_MAX_PER_ROUND) break;
+        rn++;
+        const level = classifyAgentCommand(cmd);
+        let allowed = level === 'readonly' && settings.autoAllowReadOnly !== false;
+        if (!allowed) {
+          setThinkingLabel('Menunggu izin menjalankan: ' + cmd);
+          allowed = await confirmAgentRun(cmd, level);
+        }
+        if (!allowed) {
+          runMsgs.push('Perintah "' + cmd + '" DITOLAK oleh user — tidak dijalankan. Lanjutkan dengan cara lain, jangan meminta perintah yang sama lagi.');
+          logOutput('AI Agent: perintah ditolak user — ' + cmd);
+          continue;
+        }
+        setThinkingLabel('Menjalankan: ' + cmd + '...');
+        logOutput('AI Agent: menjalankan "' + cmd + '" di terminal.');
+        const runner = agentRunner || runAgentCommand;
+        const res = await runner(cmd);
+        if (res.ok) {
+          runMsgs.push('Hasil perintah "' + cmd + '"' + (res.timedOut ? ' (timeout 30 dtk, output sebagian)' : '') + ':\n```\n' + (res.output || '(tidak ada output)') + '\n```');
+        } else {
+          runMsgs.push('Perintah "' + cmd + '" gagal: ' + res.error);
+        }
+      }
+      if (gen !== aiGen) return;
+      const followParts = [];
+      if (fileMsgs.length) followParts.push(fileMsgs.join('\n\n'));
+      if (runMsgs.length) followParts.push('Hasil perintah terminal:\n' + runMsgs.join('\n\n'));
+      apiMessages.push({ role: 'assistant', content: answer }, { role: 'user', content: followParts.join('\n\n') });
+    }
+    // Blok [READ: ...] / [RUN: ...] adalah protokol internal — jangan tampilkan ke user.
+    const finalAnswer = stripAgentBlocks(answer) || 'AI tidak memberikan jawaban.';
+    if (gen !== aiGen) return;
     hideThinking();
-    chatHistory.push({ role: 'assistant', content: answer }); trimChatHistory();
-    lastAiAnswer = answer;
-    await typeAiAnswer(answer);
-    logOutput('AI: jawaban diterima (' + answer.length + ' karakter, model ' + modelName(settings.model) + ')');
+    chatHistory.push({ role: 'assistant', content: finalAnswer }); trimChatHistory();
+    lastAiAnswer = finalAnswer;
+    await typeAiAnswer(finalAnswer);
+    logOutput('AI: jawaban diterima (' + finalAnswer.length + ' karakter, model ' + modelName(settings.model) + (rounds ? ', ' + rounds + ' ronde agent' : '') + ')');
     saveCurrentChat();
     $('btn-ai-apply').disabled = false; $('btn-ai-copy').disabled = false;
   } catch (e) {
@@ -2510,7 +2846,7 @@ function renderAttachments() {
   aiAttachments.forEach((a, i) => {
     const chip = document.createElement('span');
     chip.className = 'attach-chip';
-    chip.innerHTML = fileIconSvg(a.name) + '<span>' + escapeHtml(a.name) + '</span><button title="Hapus lampiran">×</button>';
+    chip.innerHTML = fileIconSvg(a.name, a.kind === 'folder') + '<span>' + escapeHtml(a.name) + '</span><button title="Hapus lampiran">×</button>';
     chip.querySelector('button').onclick = () => { aiAttachments.splice(i, 1); renderAttachments(); };
     box.appendChild(chip);
   });
@@ -2527,6 +2863,14 @@ async function attachFileByPath(path) {
     addAttachment({ name: fileName(path), path, content });
   } catch (e) { alert('Tidak bisa lampirkan file:\n' + e); }
 }
+// v2.7: lampirkan folder — isinya struktur tree (maks 200 entri),
+// bukan isi tiap file. Chip-nya berikon folder dan bernama "nama/".
+async function attachFolderByPath(path) {
+  try {
+    const tree = await buildFolderTree(path);
+    addAttachment({ name: fileName(path) + '/', path, content: tree.text, kind: 'folder' });
+  } catch (e) { alert('Tidak bisa lampirkan folder:\n' + e); }
+}
 function wireAiDrop() {
   const panel = $('panel-ai'); if (!panel) return;
   panel.addEventListener('dragover', (e) => { e.preventDefault(); panel.classList.add('drop-over'); });
@@ -2534,7 +2878,12 @@ function wireAiDrop() {
   panel.addEventListener('drop', async (e) => {
     e.preventDefault(); panel.classList.remove('drop-over');
     const lcPath = e.dataTransfer.getData('text/luminacode-path');
-    if (lcPath) { attachFileByPath(lcPath); return; }
+    if (lcPath) {
+      // v2.7: drop dari Explorer bisa file ATAU folder — cek dulu.
+      try { await invoke('list_dir', { path: lcPath }); attachFolderByPath(lcPath); }
+      catch (err) { attachFileByPath(lcPath); }
+      return;
+    }
     const files = [...(e.dataTransfer.files || [])];
     for (const f of files.slice(0, 5)) {
       if (f.size > 100000) { alert('File ' + f.name + ' terlalu besar untuk dilampirkan (>100 KB).'); continue; }
@@ -2556,19 +2905,19 @@ const AI_SLASH_COMMANDS = [
 async function ensureWorkspaceScan() {
   if (!rootFolder) return;
   if (workspaceFiles.length && Date.now() - workspaceScanAt < 30000) return;
-  const out = [];
+  const out = []; const dirs = [];
   async function walk(dir, depth) {
     if (out.length >= 300 || depth > 4) return;
     let entries = [];
     try { entries = await invoke('list_dir', { path: dir }); } catch (e) { return; }
     for (const en of entries) {
-      if (en.is_dir) await walk(en.path, depth + 1);
+      if (en.is_dir) { dirs.push({ path: en.path, name: en.name }); await walk(en.path, depth + 1); }
       else out.push({ path: en.path, name: en.name });
       if (out.length >= 300) return;
     }
   }
   await walk(rootFolder, 0);
-  workspaceFiles = out; workspaceScanAt = Date.now();
+  workspaceFiles = out; workspaceFolders = dirs; workspaceScanAt = Date.now();
 }
 async function updateMentionPopup() {
   const pop = $('ai-mention-popup'); const input = $('ai-input'); if (!pop || !input) return;
@@ -2582,16 +2931,20 @@ async function updateMentionPopup() {
     const files = [...tabs.filter((t) => t.path).map((t) => ({ path: t.path, name: t.name }))];
     workspaceFiles.forEach((f) => { if (!files.some((x) => x.path === f.path)) files.push(f); });
     const hits = files.filter((f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)).slice(0, 8);
-    if (!hits.length) { pop.classList.add('hidden'); return; }
+    // v2.7: @folder — folder yang cocok ditampilkan juga (ikon folder +
+    // label "folder"), diklik = lampirkan struktur foldernya.
+    const folderHits = workspaceFolders.filter((d) => d.name.toLowerCase().includes(q) || d.path.toLowerCase().includes(q)).slice(0, 4).map((d) => ({ path: d.path, name: d.name + '/', isDir: true }));
+    const all = [...folderHits, ...hits].slice(0, 8);
+    if (!all.length) { pop.classList.add('hidden'); return; }
     pop.innerHTML = '';
-    hits.forEach((f) => {
+    all.forEach((f) => {
       const el = document.createElement('div');
       el.className = 'mention-item';
-      el.innerHTML = fileIconSvg(f.name) + escapeHtml(f.name) + '<span class="mid">' + escapeHtml(f.path) + '</span>';
+      el.innerHTML = fileIconSvg(f.name, !!f.isDir) + escapeHtml(f.name) + (f.isDir ? '<span class="mid">folder</span>' : '') + '<span class="mid">' + escapeHtml(f.path) + '</span>';
       el.onclick = () => {
         input.value = before.slice(0, before.length - mAt[0].length) + '@' + f.name + ' ' + val.slice(cursor);
         pop.classList.add('hidden');
-        attachFileByPath(f.path);
+        if (f.isDir) attachFolderByPath(f.path); else attachFileByPath(f.path);
         input.focus();
       };
       pop.appendChild(el);
@@ -2714,9 +3067,19 @@ function loadXterm() {
   return xtermLoading;
 }
 function termListen() {
-  if (termUnlisten) return;
-  if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
-    window.__TAURI__.event.listen('term-output', (e) => {
+  // v2.7 (regresi terminal): cek event API DULU — sebelumnya guard ini
+  // diam-diam tidak mendaftarkan listener kalau __TAURI__.event tidak
+  // ada, jadi terminal mati total tanpa pesan apa pun. Sekarang kegagalan
+  // tampil sebagai status di panel + dicatat di Output.
+  const ev = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
+  if (!ev) {
+    termEventMissing = true;
+    updateTermStatus('Terminal: event Tauri tidak tersedia — output terminal tidak bisa diterima. Coba restart aplikasi.');
+    logOutput('Terminal: __TAURI__.event.listen tidak tersedia — listener term-output tidak terdaftar.');
+    return false;
+  }
+  if (termUnlisten) return true;
+  window.__TAURI__.event.listen('term-output', (e) => {
       const p = e.payload;
       const id = (p && typeof p === 'object') ? p.id : activeTermId;
       const text = (p && typeof p === 'object') ? p.text : String(p || '');
@@ -2727,6 +3090,16 @@ function termListen() {
       // di sini juga akan menduplikasi prompt awal, dan fallback ke
       // activeTerminal() bisa menulis output ke terminal yang SALAH.
       if (t && t.xterm && t.replayed) t.xterm.write(text);
+      // v2.7: tangkap output untuk [RUN: ...] agent (sampai sentinel).
+      if (termCapture && termCapture.termId === id) {
+        termCapture.buf += text;
+        const idx = termCapture.buf.indexOf(termCapture.sentinel);
+        if (idx !== -1) termCapture.finish(termCapture.buf.slice(0, idx), false);
+      }
+    }).catch(() => {
+      termEventMissing = true;
+      updateTermStatus('Terminal: gagal mendaftarkan listener output — terminal tidak bisa menerima output.');
+      logOutput('Terminal: listen term-output gagal.');
     });
     window.__TAURI__.event.listen('term-exited', (e) => {
       const id = (typeof e.payload === 'number') ? e.payload : (e.payload && e.payload.id);
@@ -2738,7 +3111,7 @@ function termListen() {
         renderTermList(); updateTermStatus();
       }
     }).then((fn) => { termUnlisten = fn; }).catch(() => {});
-  }
+  return true;
 }
 function activeTerminal() { return terminals.find((x) => x.id === activeTermId) || null; }
 function splitTerminal() { return terminals.find((x) => x.id === splitTermId) || null; }
@@ -2747,16 +3120,23 @@ function updateTermStatus(msg) {
   const st = $('term-status'); if (!st) return;
   const alive = terminals.some((x) => x.alive);
   if (msg) { st.textContent = msg; st.classList.remove('hidden'); return; }
+  // v2.7: peringatan event hilang bersifat sticky — jangan disembunyikan
+  // oleh updateTermStatus() biasa, supaya kegagalan tetap terlihat.
+  if (termEventMissing) { st.textContent = 'Peringatan: event terminal tidak tersedia — output live mungkin tidak tampil. Coba restart aplikasi.'; st.classList.remove('hidden'); return; }
   if (!alive) { st.textContent = 'Tidak ada terminal aktif — klik + New untuk membuka ' + shellLabel(termShell) + '.'; st.classList.remove('hidden'); }
   else st.classList.add('hidden');
 }
 function sizeTermFor(t) {
   if (!t || !t.xterm) return;
   const el = t.wrap; if (!el || !el.clientWidth) {
-    // Layout belum jalan (panel baru dibuka) — retry sebentar lagi.
+    // Layout belum jalan (panel baru dibuka) — retry sebentar lagi,
+    // dibatasi supaya tidak retry selamanya kalau panel tidak terlihat.
+    t._sizeRetries = (t._sizeRetries || 0) + 1;
+    if (t._sizeRetries > 25) { logOutput('Terminal: panel tidak pernah punya ukuran — terminal mungkin tidak terlihat.'); return; }
     setTimeout(() => sizeTermFor(t), 120);
     return;
   }
+  t._sizeRetries = 0;
   const cols = Math.max(20, Math.floor(el.clientWidth / 8));
   const rows = Math.max(5, Math.floor(el.clientHeight / 17));
   try { t.xterm.resize(cols, rows); } catch (e) {}
@@ -2783,11 +3163,23 @@ async function createTerminal(shell, opts) {
   const isSplit = !!opts.split;
   const wrap = isSplit ? $('term-xterm-2') : $('term-xterm');
   const t = { id, name: shellLabel(useShell) + ' ' + (terminals.length + 1), shell: useShell, color: '', xterm: null, wrap, alive: true, replayed: false };
-  const xt = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: themeDef(settings.theme).termBg, foreground: themeDef(settings.theme).termFg } });
-  try { xt.open(wrap); } catch (e) { updateTermStatus('Gagal buka terminal: ' + e.message); try { await invoke('term_kill', { id }); } catch (e2) {} return null; }
-  xt.onData((d) => { if (t.alive) invoke('term_write', { id: t.id, data: d }).catch(() => {}); });
-  xt.onResize((s) => { if (t.alive) invoke('term_resize', { id: t.id, cols: s.cols, rows: s.rows }).catch(() => {}); });
-  new ResizeObserver(() => sizeTermFor(t)).observe(wrap);
+  // v2.7 (regresi terminal): constructor + open + wiring xterm TIDAK
+  // boleh throw diam-diam — sebelumnya `new Terminal()` berada di luar
+  // try/catch dan toggleTerminal memanggil createTerminal tanpa .catch,
+  // jadi panel terbuka kosong tanpa pesan apa pun saat konstruktor gagal.
+  let xt;
+  try {
+    xt = new Terminal({ cursorBlink: true, fontFamily: 'Consolas, "Cascadia Code", monospace', fontSize: 13, theme: { background: themeDef(settings.theme).termBg, foreground: themeDef(settings.theme).termFg } });
+    xt.open(wrap);
+    xt.onData((d) => { if (t.alive) invoke('term_write', { id: t.id, data: d }).catch(() => {}); });
+    xt.onResize((s) => { if (t.alive) invoke('term_resize', { id: t.id, cols: s.cols, rows: s.rows }).catch(() => {}); });
+    new ResizeObserver(() => sizeTermFor(t)).observe(wrap);
+  } catch (e) {
+    updateTermStatus('Gagal buka terminal: ' + (e && e.message ? e.message : e));
+    logOutput('Terminal: gagal buka xterm — ' + e);
+    try { await invoke('term_kill', { id }); } catch (e2) {}
+    return null;
+  }
   t.xterm = xt;
   terminals.push(t);
   if (isSplit) { splitTermId = id; $('term-split-wrap').classList.remove('hidden'); }
@@ -2797,22 +3189,37 @@ async function createTerminal(shell, opts) {
   // t.replayed di-set di blok sinkron yang sama dengan penulisan hasil
   // poll, supaya tidak ada event yang hilang/duplikat di antaranya
   // (JS single-threaded: callback event tidak bisa menyela blok ini).
+  let pollFailed = false;
   try {
     const replay = await invoke('term_poll', { id });
     if (replay) xt.write(replay);
-  } catch (e) { /* command lama / gagal poll — event tetap jalan */ }
+  } catch (e) {
+    // v2.7: kegagalan term_poll WAJIB terlihat (bukan ditelan diam-diam).
+    pollFailed = true;
+    logOutput('Terminal: term_poll gagal — ' + e + ' (prompt awal mungkin hilang, output selanjutnya tetap jalan).');
+  }
   t.replayed = true;
   renderTermList(); updateTermStatus();
+  if (pollFailed) updateTermStatus('Peringatan: prompt awal mungkin hilang (term_poll gagal) — output selanjutnya tetap jalan.');
   requestAnimationFrame(() => sizeTermFor(t));
   setTimeout(() => sizeTermFor(t), 300);
   logOutput('Terminal #' + id + ' dimulai (' + shellLabel(useShell) + ').');
   return t;
 }
 async function ensureTerminal() {
-  const t = activeTerminal();
-  if (t && t.alive && t.xterm) return t;
-  if (t && !t.alive) { await killTerminal(t.id, true); }
-  return createTerminal(termShell);
+  // v2.7 (regresi terminal): JANGAN PERNAH reject diam-diam — pemanggil
+  // (toggleTerminal / newTerminal) memanggil ini tanpa await; rejection
+  // = panel kosong tanpa pesan ("terminal ga bisa kebuka").
+  try {
+    const t = activeTerminal();
+    if (t && t.alive && t.xterm) return t;
+    if (t && !t.alive) { await killTerminal(t.id, true); }
+    return await createTerminal(termShell);
+  } catch (e) {
+    updateTermStatus('Gagal buka terminal: ' + (e && e.message ? e.message : e));
+    logOutput('Terminal: gagal buka — ' + e);
+    return null;
+  }
 }
 async function termWriteActive(data) {
   let t = activeTerminal();
@@ -2828,16 +3235,37 @@ function showBottomTab(name) {
 }
 function toggleTerminal() {
   const panel = $('bottom-panel');
-  const willShow = panel.classList.contains('hidden');
-  panel.classList.toggle('hidden', !willShow);
-  // v2.6.1 (BUG 4): listener dulu sebelum ensureTerminal() (yang bisa
-  // memanggil createTerminal → term_start) supaya prompt awal tidak hilang.
-  if (willShow) { termListen(); showBottomTab('terminal'); ensureTerminal(); if (xterm) xterm.focus(); }
+  const termTab = document.querySelector('.ptab[data-ptab="terminal"]');
+  const termActive = termTab && termTab.classList.contains('active');
+  // v2.7 (regresi terminal): Ctrl+` dulu menutup panel begitu saja kalau
+  // panel sudah terbuka di tab lain (mis. Problems) — user menekan shortcut
+  // lalu panel HILANG, dikira "terminal ga bisa kebuka". Sekarang (ala
+  // VS Code): panel tertutup ATAU tab terminal belum aktif → tampilkan
+  // terminal; panel sudah menampilkan terminal → baru sembunyikan.
+  if (panel.classList.contains('hidden') || !termActive) {
+    panel.classList.remove('hidden');
+    // v2.6.1 (BUG 4): listener dulu sebelum ensureTerminal() (yang bisa
+    // memanggil createTerminal → term_start) supaya prompt awal tidak hilang.
+    termListen(); showBottomTab('terminal');
+    updateTermStatus('Membuka terminal (' + shellLabel(termShell) + ')...');
+    ensureTerminal().then((t) => { if (t && t.xterm) t.xterm.focus(); }).catch((e) => {
+      updateTermStatus('Gagal buka terminal: ' + (e && e.message ? e.message : e));
+      logOutput('Terminal: gagal buka — ' + e);
+    });
+  } else {
+    panel.classList.add('hidden');
+  }
 }
 async function restartTerminal() {
   const t = activeTerminal();
   if (t) { await killTerminal(t.id, true); }
-  const nt = await createTerminal(t ? t.shell : termShell);
+  let nt = null;
+  try { nt = await createTerminal(t ? t.shell : termShell); }
+  catch (e) {
+    updateTermStatus('Gagal restart terminal: ' + (e && e.message ? e.message : e));
+    logOutput('Terminal: gagal restart — ' + e);
+    return;
+  }
   if (nt && nt.xterm) nt.xterm.focus();
 }
 async function newTerminal(shell) {
@@ -2845,8 +3273,18 @@ async function newTerminal(shell) {
   const panel = $('bottom-panel');
   if (panel.classList.contains('hidden')) { panel.classList.remove('hidden'); showBottomTab('terminal'); }
   if (terminals.filter((x) => x.alive).length >= 4) { alert('Maks 4 terminal aktif — matikan satu dulu (Kill).'); return null; }
-  const t = await createTerminal(shell || termShell);
-  if (t && t.xterm) t.xterm.focus();
+  // v2.7: tombol + New HARUS memberi feedback — status "Membuka..." dulu,
+  // lalu sukses (status hilang) atau gagal + alasan (status tetap tampil).
+  updateTermStatus('Membuka terminal (' + shellLabel(shell || termShell) + ')...');
+  let t = null;
+  try { t = await createTerminal(shell || termShell); }
+  catch (e) {
+    updateTermStatus('Gagal buka terminal: ' + (e && e.message ? e.message : e));
+    logOutput('Terminal: gagal buka dari tombol + New — ' + e);
+    return null;
+  }
+  if (!t) { logOutput('Terminal: gagal dibuka dari tombol + New (lihat status di panel).'); return null; }
+  if (t.xterm) t.xterm.focus();
   return t;
 }
 async function killTerminal(id, silent) {
@@ -3455,7 +3893,7 @@ document.addEventListener('keydown', (e) => {
 // v2.6.1 (BUG 1): seluruh init dibungkus try/catch — kalau ada yang
 // throw saat startup, tampilkan overlay error (bukan layar putih diam).
 // Flag __LUMINA_BOOTED__ dimatikan oleh boot-watchdog di index.html.
-const APP_VERSION = '2.6.1.12.2026';
+const APP_VERSION = '2.7.12.2026';
 try {
 document.documentElement.dataset.theme = settings.theme;
 $('welcome-version').textContent = APP_VERSION;
@@ -3516,6 +3954,21 @@ window.__lcTest = {
   startLivePreview, stopLivePreview,
   get livePreview() { return livePreview; },
   setTestRootFolder(p) { rootFolder = p; },
+  // v2.7: export untuk tes Agent Mode.
+  buildFolderTree, resolveAgentPath, parseReadBlocks, stripReadBlocks,
+  buildAgentSystemPrompt, attachFolderByPath, sendAi,
+  // v2.7 (RUN agent + regresi terminal): export untuk tes.
+  parseRunBlocks, stripRunBlocks, stripAgentBlocks, classifyAgentCommand,
+  confirmAgentRun, runAgentCommand, startTermCapture,
+  setAgentRunner(fn) { agentRunner = fn; },
+  get termEventMissing() { return termEventMissing; },
+  setTermEventMissing(v) { termEventMissing = v; },
+  get termCapture() { return termCapture; },
+  toggleTerminal, toggleBottomPanel, newTerminal, ensureTerminal,
+  ensureWorkspaceScan, updateMentionPopup,
+  get workspaceFolders() { return workspaceFolders; },
+  get rootFolder() { return rootFolder; },
+  get chatHistory() { return chatHistory; },
   winCmd, closeWindowApp,
   // Pasang Monaco tiruan untuk tes (tanpa CDN): {editor, monacoReady}.
   setMonacoMock(ed, mon) {

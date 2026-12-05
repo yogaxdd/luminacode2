@@ -521,12 +521,12 @@ fn term_start(app: tauri::AppHandle, cwd: Option<String>, shell: Option<String>)
                         }
                     }
                     let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if app2
-                        .emit("term-output", TermOutput { id, text })
-                        .is_err()
-                    {
-                        break;
-                    }
+                    // v2.7 (regresi terminal): emit gagal JANGAN menghentikan
+                    // thread reader — kalau thread berhenti, terminal mati
+                    // total tanpa pesan (prompt awal ada dari replay, tapi
+                    // output selanjutnya hilang selamanya). Terus baca;
+                    // berhenti hanya saat child keluar (read EOF/error).
+                    let _ = app2.emit("term-output", TermOutput { id, text });
                 }
             }
         }

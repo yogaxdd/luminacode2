@@ -1,5 +1,23 @@
 # Changelog LuminaCode
 
+## v2.7.12.2026 (2026-12-05)
+
+AI jadi **Agent coding ala opencode** — bisa melihat folder, membaca file, mengubah file (lewat diff Accept/Reject yang sudah ada), dan menjalankan perintah terminal dengan izin user. Plus perbaikan regresi terminal (terminal tidak bisa kebuka lagi setelah v2.6.1).
+
+### AI Agent
+- **Konteks folder otomatis** — saat ada folder yang dibuka di Explorer, AI otomatis mendapat struktur folder itu (rekursif, maks 200 entri, skip `.git` / `node_modules` / `__pycache__` / `.venv` / `dist` / `target`). Toggle "Sertakan struktur folder" di panel AI (default ON) di samping "Sertakan file aktif". Pertanyaan "ini folder isinya apa aja?" kini dijawab dari tree — tidak lagi "kirim ls -la".
+- **Agent Mode (loop baca file)** — toggle "Agent Mode" di panel AI (default ON). System prompt memberi tahu AI bahwa ia bisa meminta isi file dengan blok `[READ: path/relatif/file]`; app membaca file lewat command Rust `read_text_file` (maks 100 KB/file, maks 5 file/ronde, maks 5 ronde, total 200 KB), lalu mengirim isinya kembali ke AI. Status "Membaca modules/recon.py..." tampil saat agent sedang membaca. Path traversal (`..`, path absolut) ditolak; file binary tidak dibaca sebagai teks. Agent Mode OFF = perilaku chat lama.
+- **Jalankan perintah terminal (`[RUN: perintah]`)** — AI bisa meminta eksekusi perintah di terminal PTY project. Setiap perintah HARUS dikonfirmasi user dulu (tombol Izinkan / Tolak muncul di chat, ala opencode) — kecuali perintah baca saja (`ls`/`dir`, `cat`/`type`, `git status`/`log`/`diff`) yang auto-jalan kalau toggle "Auto-izinkan perintah baca saja" ON (default ON, bisa dimatikan di Settings → AI Agent). Perintah berbahaya (`rm`, `del`, `format`, dsb.) selalu minta konfirmasi dan ditandai merah. Perintah dengan chaining/pipe/redirect (`;`, `|`, `>`, `$()`) tidak pernah auto-jalan. Maks 3 perintah/ronde, timeout 30 dtk, output ditangkap lewat sentinel dan dikirim balik ke AI (maks 20 KB). Semua aksi agent dicatat di Output.
+- **Ubah file via diff** — AI mengusulkan perubahan lewat blok kode biasa; user menerapkan lewat tombol Apply (preview diff merah/hijau, Accept/Reject per blok) sebelum ditulis ke disk (sistem v2.6, kini dijelaskan di system prompt agent).
+- **@folder mention** — di input AI, `@` kini juga menawarkan folder; pilih folder → strukturnya dilampirkan sebagai chip konteks seperti chip file.
+- **Keamanan + ringan** — tidak ada proses/language server baru; semua di frontend + command Rust yang sudah ada. Blok `[READ: ...]` / `[RUN: ...]` adalah protokol internal dan tidak pernah tampil di jawaban final.
+
+### Regresi terminal (prioritas)
+- **Terminal tidak bisa kebuka lagi (v2.6.1 → v2.7)** — dari pembacaan kode, penyebab paling mungkin: (1) `new Terminal()` berada di luar try/catch dan `toggleTerminal`/`ensureTerminal` memanggil `createTerminal` tanpa `.catch` — kalau konstruktor xterm throw, panel terbuka kosong tanpa pesan; (2) `termListen()` diam-diam tidak mendaftarkan listener kalau `__TAURI__.event` tidak tersedia; (3) Ctrl+` menutup panel begitu saja kalau panel sudah terbuka di tab lain (mis. Problems), jadi user mengira terminal tidak bisa kebuka; (4) thread reader Rust di `term_start` berhenti permanen kalau `emit("term-output")` error sekali. Perbaikan: semua kegagalan terminal (load xterm, `term_start`, `term_poll`, konstruktor) kini tampil sebagai teks error jelas di panel terminal + dicatat di Output; `ensureTerminal` tidak pernah reject diam-diam; tombol "Buka Terminal"/"+ New" selalu memberi feedback ("Membuka terminal..." → sukses/gagal + alasan); Ctrl+` ala VS Code (panel tertutup atau tab lain aktif → tampilkan terminal; sudah di tab terminal → sembunyikan); thread reader Rust terus membaca walau emit gagal; retry `sizeTermFor` dibatasi (25x) supaya tidak retry selamanya.
+
+### Tes
+- 29 tes jsdom lolos (19 lama + 10 baru v2.7): tree terkirim + `.git` di-skip, loop READ end-to-end, traversal ditolak, toggle OFF mematikan loop, klasifikasi RUN (baca-saja/konfirmasi/berbahaya), RUN auto-allow tanpa dialog, RUN berbahaya ditolak user → tidak jalan, event Tauri hilang → status error, Ctrl+` pindah tab (bukan menutup), `term_start` gagal → null + status error.
+
 ## v2.6.1.12.2026 (2026-12-05)
 
 Hotfix dari hasil tes user di laptop Windows asli (6 bug, screenshot v2.6).

@@ -39,11 +39,14 @@ const { document } = window;
 let termIdSeq = 0;
 const invokeCalls = [];   // v2.6.1: urutan command yang dipanggil (untuk tes)
 const listenCalls = [];    // v2.6.1: event yang di-listen (untuk tes terminal)
+let aiChatScript = [];   // v2.7: jawaban AI yang di-script per tes (ai_chat)
+let lastAiChatMessages = null; // v2.7: pesan terakhir yang dikirim ke ai_chat
+let failTermStart = false; // v2.7: kalau true, term_start melempar (tes regresi)
 window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
       invokeCalls.push(cmd);
-      if (cmd === 'term_start') return ++termIdSeq;
+      if (cmd === 'term_start') { if (failTermStart) throw new Error('PTY gagal start (tes)'); return ++termIdSeq; }
       if (cmd === 'term_kill' || cmd === 'term_write' || cmd === 'term_resize') return 'ok';
       if (cmd === 'term_poll') return 'PS C:\\test> '; // replay buffer (v2.6.1)
       if (cmd === 'live_preview_start') return 8123;
@@ -51,10 +54,27 @@ window.__TAURI__ = {
       if (cmd === 'win_minimize' || cmd === 'win_close') return undefined;
       if (cmd === 'win_maximize_toggle') return true;
       if (cmd === 'win_is_maximized') return false;
+      if (cmd === 'ai_chat') {
+        lastAiChatMessages = args && args.messages ? args.messages : null;
+        const r = aiChatScript.shift();
+        if (r === undefined) throw new Error('ai_chat dipanggil tanpa script (tes)');
+        return r;
+      }
       if (cmd === 'read_text_file') return 'class ReconScanner:\n    pass\n';
       if (cmd === 'write_text_file') return undefined;
       if (cmd === 'pick_save') return null;
-      if (cmd === 'list_dir') return [];
+      if (cmd === 'list_dir') {
+        const p = (args && args.path) || '';
+        if (p === '/tmp/test') return [
+          { name: 'README.md', path: '/tmp/test/README.md', is_dir: false },
+          { name: 'src', path: '/tmp/test/src', is_dir: true },
+          { name: '.git', path: '/tmp/test/.git', is_dir: true },
+        ];
+        if (p === '/tmp/test/src') return [
+          { name: 'main.py', path: '/tmp/test/src/main.py', is_dir: false },
+        ];
+        return [];
+      }
       throw new Error('invoke tak dikenal di tes: ' + cmd);
     },
   },
@@ -119,7 +139,7 @@ async function test(name, fn) {
   catch (e) { console.error('  FAIL ' + name + '\n      ' + e.message); process.exitCode = 1; }
 }
 
-console.log('LuminaCode v2.6.1 — tes jsdom');
+console.log('LuminaCode v2.7 — tes jsdom');
 
 // 1) Markdown jawaban AI ke-render dengan marked asli
 await test('Markdown AI: **tebal** dan `kode` ke-render (marked asli)', async () => {
@@ -242,6 +262,7 @@ await test('Quick Open tanpa folder: tampil petunjuk (bukan daftar kosong diam-d
 class FakeTerminal {
   constructor() { this.written = ''; this.element = document.createElement('div'); }
   open() {}
+  focus() {}
   onData() {}
   onResize() {}
   resize() {}
@@ -343,6 +364,196 @@ await test('v2.6.1 Window controls: winCmd memanggil command Rust win_minimize',
   const ok = await T.winCmd('win_minimize');
   assert.ok(ok, 'winCmd gagal');
   assert.ok(invokeCalls.includes('win_minimize'), 'command Rust win_minimize tidak dipanggil: ' + invokeCalls.join(','));
+});
+
+// ---------- v2.7 Agent Mode + RUN + regresi terminal ----------
+
+// 20) Struktur folder: tree terkirim, .git di-skip, system prompt berisi protokol READ
+await test('v2.7 Agent tree: buildFolderTree berisi README/src/main.py, .git di-skip; system prompt tawarkan READ', async () => {
+  T.setTestRootFolder('/tmp/test');
+  const tree = await T.buildFolderTree('/tmp/test');
+  assert.ok(tree.text.includes('README.md'), 'README hilang: ' + tree.text);
+  assert.ok(tree.text.includes('src/'), 'folder src hilang: ' + tree.text);
+  assert.ok(tree.text.includes('main.py'), 'main.py hilang: ' + tree.text);
+  assert.ok(!tree.text.includes('.git'), '.git ikut terkirim ke AI: ' + tree.text);
+  assert.strictEqual(tree.entries, 3, 'jumlah entri salah: ' + tree.entries);
+  const sys = T.buildAgentSystemPrompt(tree.text, true);
+  assert.ok(sys.includes('[READ:'), 'system prompt tidak menjelaskan [READ:]');
+  assert.ok(sys.includes('JANGAN PERNAH meminta user mengirim tangkapan layar'), 'system prompt masih membiarkan jawaban "kirim ls -la"');
+  assert.ok(sys.includes('[RUN:'), 'system prompt tidak menjelaskan [RUN:]');
+  T.setTestRootFolder('');
+});
+
+// 21) Path traversal ditolak
+await test('v2.7 Agent path: ../, path absolut, dan drive letter ditolak; path relatif valid lolos', async () => {
+  T.setTestRootFolder('/tmp/test');
+  assert.strictEqual(T.resolveAgentPath('../evil.py'), null, '../ lolos!');
+  assert.strictEqual(T.resolveAgentPath('a/../../evil.py'), null, '.. di tengah lolos!');
+  assert.strictEqual(T.resolveAgentPath('/etc/passwd'), null, 'path absolut lolos!');
+  assert.strictEqual(T.resolveAgentPath('C:\\Windows\\x.py'), null, 'drive letter lolos!');
+  assert.strictEqual(T.resolveAgentPath('src/main.py'), '/tmp/test/src/main.py', 'path relatif valid ditolak');
+  T.setTestRootFolder('');
+});
+
+// 22) Loop READ end-to-end: "ini folder isinya apa aja?" dijawab dari tree + isi file
+await test('v2.7 Agent loop READ: AI minta file, isi file kembali, jawaban final tanpa blok READ', async () => {
+  T.setTestRootFolder('/tmp/test');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-include-tree').checked = true;
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  document.getElementById('ai-input').value = 'ini folder isinya apa aja?';
+  aiChatScript = [
+    'Folder ini berisi README dan src. [READ: README.md]',
+    'Folder ini berisi README.md (penjelasan project) dan src/main.py (entry point).',
+  ];
+  invokeCalls.length = 0;
+  await T.sendAi();
+  await tick(100);
+  assert.ok(invokeCalls.includes('read_text_file'), 'read_text_file tidak dipanggil — loop READ tidak jalan');
+  assert.ok(lastAiChatMessages && lastAiChatMessages.some((m) => m.content && m.content.includes('ReconScanner')), 'isi file tidak dikirim balik ke AI');
+  const last = T.chatHistory[T.chatHistory.length - 1];
+  assert.strictEqual(last.role, 'assistant');
+  assert.ok(last.content.includes('README.md'), 'jawaban final hilang: ' + last.content);
+  assert.ok(!last.content.includes('[READ:'), 'blok [READ:] masih tampil di jawaban final');
+  assert.ok(!last.content.includes('ls -la') && !last.content.includes('tangkapan layar'), 'jawaban masih minta ls / screenshot');
+  T.setTestRootFolder('');
+});
+
+// 23) Toggle Agent Mode OFF mematikan loop
+await test('v2.7 Agent OFF: toggle mati → AI tidak membaca file; system prompt tidak tawarkan READ', async () => {
+  T.setTestRootFolder('/tmp/test');
+  document.getElementById('ai-agent-mode').checked = false;
+  document.getElementById('ai-input').value = 'apa isi README?';
+  aiChatScript = ['Saya butuh isi file. [READ: README.md]'];
+  invokeCalls.length = 0;
+  await T.sendAi();
+  await tick(100);
+  assert.ok(!invokeCalls.includes('read_text_file'), 'loop READ jalan padahal Agent Mode OFF');
+  const last = T.chatHistory[T.chatHistory.length - 1];
+  assert.ok(!last.content.includes('[READ:'), 'blok READ bocor ke jawaban');
+  assert.ok(!T.buildAgentSystemPrompt('x', false).includes('[READ:'), 'system prompt OFF masih menawarkan READ');
+  document.getElementById('ai-agent-mode').checked = true;
+  T.setTestRootFolder('');
+});
+
+// 24) Klasifikasi perintah RUN
+await test('v2.7 RUN klasifikasi: baca-saja / konfirmasi / berbahaya', async () => {
+  const c = T.classifyAgentCommand;
+  assert.strictEqual(c('ls'), 'readonly');
+  assert.strictEqual(c('dir'), 'readonly');
+  assert.strictEqual(c('git status'), 'readonly');
+  assert.strictEqual(c('git log --oneline'), 'readonly');
+  assert.strictEqual(c('cat main.py'), 'readonly');
+  assert.strictEqual(c('python --version'), 'readonly');
+  assert.strictEqual(c('python main.py'), 'confirm');
+  assert.strictEqual(c('npm install'), 'confirm');
+  assert.strictEqual(c('git push'), 'confirm');
+  assert.strictEqual(c('ls; rm -rf x'), 'confirm', 'chaining harus konfirmasi, bukan auto');
+  assert.strictEqual(c('rm -rf dist'), 'danger');
+  assert.strictEqual(c('del file.txt'), 'danger');
+  assert.strictEqual(c('format C:'), 'danger');
+});
+
+// 25) RUN auto-allow: git status jalan tanpa dialog, hasil kembali ke AI
+await test('v2.7 RUN auto: git status jalan tanpa dialog, hasil kembali ke AI', async () => {
+  T.setTestRootFolder('/tmp/test');
+  document.getElementById('ai-agent-mode').checked = true;
+  T.settings.autoAllowReadOnly = true;
+  document.getElementById('ai-input').value = 'cek git status';
+  const ran = [];
+  T.setAgentRunner(async (cmd) => { ran.push(cmd); return { ok: true, output: 'On branch main\nnothing to commit' }; });
+  aiChatScript = [
+    'Saya cek dulu. [RUN: git status]',
+    'Repo bersih, branch main, tidak ada perubahan.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  assert.deepStrictEqual(ran, ['git status'], 'runner tidak dipanggil dengan git status: ' + JSON.stringify(ran));
+  assert.ok(!document.querySelector('.agent-confirm'), 'dialog konfirmasi muncul padahal perintah baca saja');
+  assert.ok(lastAiChatMessages.some((m) => m.content && m.content.includes('On branch main')), 'hasil perintah tidak dikirim balik ke AI');
+  const last = T.chatHistory[T.chatHistory.length - 1];
+  assert.ok(last.content.includes('Repo bersih'), 'jawaban final salah: ' + last.content);
+  assert.ok(!last.content.includes('[RUN:'), 'blok RUN bocor ke jawaban');
+  T.setAgentRunner(null);
+  T.setTestRootFolder('');
+});
+
+// 26) RUN berbahaya: dialog muncul, Tolak → perintah tidak jalan, AI diberi tahu
+await test('v2.7 RUN berbahaya: dialog muncul, Tolak → perintah tidak jalan, AI diberi tahu', async () => {
+  T.setTestRootFolder('/tmp/test');
+  document.getElementById('ai-agent-mode').checked = true;
+  T.settings.autoAllowReadOnly = true;
+  document.getElementById('ai-input').value = 'hapus folder dist';
+  const ran = [];
+  T.setAgentRunner(async (cmd) => { ran.push(cmd); return { ok: true, output: 'deleted' }; });
+  aiChatScript = [
+    'Saya hapus dulu. [RUN: rm -rf dist]',
+    'Baik, saya tidak menghapusnya. Folder dist tetap ada.',
+  ];
+  const p = T.sendAi();
+  await tick(150);
+  const dlg = document.querySelector('.agent-confirm.danger');
+  assert.ok(dlg, 'dialog konfirmasi berbahaya tidak muncul');
+  assert.ok(dlg.textContent.includes('rm -rf dist'), 'perintah tidak tampil di dialog');
+  document.querySelector('.agent-confirm .agent-deny').click();
+  await p;
+  await tick(100);
+  assert.deepStrictEqual(ran, [], 'perintah berbahaya JALAN padahal ditolak!');
+  assert.ok(lastAiChatMessages.some((m) => m.content && m.content.includes('DITOLAK')), 'penolakan tidak dikirim balik ke AI');
+  const last = T.chatHistory[T.chatHistory.length - 1];
+  assert.ok(last.content.includes('tidak menghapus'), 'jawaban final salah: ' + last.content);
+  T.setAgentRunner(null);
+  T.setTestRootFolder('');
+});
+
+// 27) Regresi terminal: event Tauri hilang → status error jelas, bukan panel kosong
+await test('v2.7 Terminal regresi: event Tauri hilang → status error jelas, bukan panel kosong', async () => {
+  const savedEvent = window.__TAURI__.event;
+  window.__TAURI__.event = undefined;
+  T.setTermEventMissing(false);
+  document.getElementById('bottom-panel').classList.add('hidden');
+  T.toggleTerminal();
+  await tick(150);
+  assert.ok(T.termEventMissing, 'flag termEventMissing tidak di-set');
+  const st = document.getElementById('term-status');
+  assert.ok(!st.classList.contains('hidden'), 'status error tersembunyi');
+  assert.ok(st.textContent.includes('tidak tersedia'), 'pesan error tidak jelas: ' + st.textContent);
+  window.__TAURI__.event = savedEvent;
+  T.setTermEventMissing(false);
+  const created = T.terminals[T.terminals.length - 1];
+  if (created) await T.killTerminal(created.id);
+});
+
+// 28) Regresi terminal: Ctrl+` saat panel terbuka di tab lain → pindah ke Terminal (bukan menutup)
+await test('v2.7 Terminal regresi: Ctrl+` saat panel terbuka di tab lain → pindah ke Terminal (bukan menutup)', async () => {
+  const panel = document.getElementById('bottom-panel');
+  panel.classList.remove('hidden');
+  document.querySelector('.ptab[data-ptab="problems"]').click();
+  await tick(50);
+  assert.ok(document.querySelector('.ptab[data-ptab="problems"]').classList.contains('active'), 'tab Problems tidak aktif');
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: '`', ctrlKey: true, bubbles: true }));
+  await tick(150);
+  assert.ok(!panel.classList.contains('hidden'), 'panel malah tertutup — Ctrl+` menutup panel');
+  assert.ok(document.querySelector('.ptab[data-ptab="terminal"]').classList.contains('active'), 'tab Terminal tidak aktif setelah Ctrl+`');
+  const live = T.terminals.find((x) => x.alive);
+  if (live) await T.killTerminal(live.id);
+});
+
+// 29) Regresi terminal: term_start gagal → null + status error; ensureTerminal tidak throw
+await test('v2.7 Terminal regresi: term_start gagal → null + status error; ensureTerminal tidak throw', async () => {
+  failTermStart = true;
+  invokeCalls.length = 0;
+  const t = await T.createTerminal('powershell');
+  assert.strictEqual(t, null, 'createTerminal mengembalikan terminal padahal term_start gagal');
+  const st = document.getElementById('term-status');
+  assert.ok(!st.classList.contains('hidden'), 'status error tersembunyi');
+  assert.ok(st.textContent.includes('Gagal mulai terminal'), 'pesan error tidak jelas: ' + st.textContent);
+  let threw = false, res = 'unset';
+  try { res = await T.ensureTerminal(); } catch (e) { threw = true; }
+  assert.ok(!threw, 'ensureTerminal throw — pemanggil tanpa await akan gagal diam-diam');
+  assert.strictEqual(res, null, 'ensureTerminal harus mengembalikan null saat gagal');
+  failTermStart = false;
 });
 
 console.log(`\n${passed} tes lolos${process.exitCode ? ' (ADA YANG GAGAL)' : ''}`);

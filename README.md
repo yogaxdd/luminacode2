@@ -1,15 +1,15 @@
-# LuminaCode v2.6.1.12.2026
+# LuminaCode v2.7.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.6.1.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.6.1+2026` karena Cargo (semver) menolak
+**Versi tampil: `2.7.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.7.12+2026` karena Cargo (semver) menolak
 `2.5.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
-welcome page, About) yang tampil tetap `2.5.12.2026` persis seperti
+welcome page, About) yang tampil tetap `2.7.12.2026` persis seperti
 yang diminta.
 
 **Referensi tampilan: [vscode.dev](https://vscode.dev)** (VS Code for the
@@ -37,17 +37,31 @@ Jangan campur file ke repo itu.
 Tes jsdom di `tests/` membuktikan perbaikan bug v2.6 tanpa butuh Windows:
 
 ```
-cd tests && npm install && node run-tests.mjs   # 12 tes
+cd tests && npm install && node run-tests.mjs   # 29 tes
 ```
 
 Mencakup: Markdown AI ke-render (marked asli + fallback bawaan),
 tutup tab terakhir mengosongkan editor, Ctrl+W, Ctrl+L, model picker,
-diff, empty state, Conversations, lampiran, Quick Open.
+diff, empty state, Conversations, lampiran, Quick Open, **Agent Mode
+(tree folder, loop READ, traversal ditolak, toggle OFF), RUN terminal
+(klasifikasi, auto-allow, konfirmasi berbahaya), dan regresi terminal
+(event hilang, Ctrl+`, term_start gagal)**.
 
-## Yang baru di v2.6.1.12.2026
+## Yang baru di v2.7.12.2026
 
 Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
 
+- **AI Agent ala opencode**: AI otomatis melihat struktur folder yang
+  dibuka (toggle "Sertakan struktur folder"), bisa membaca file lewat
+  `[READ: ...]` (Agent Mode, maks 5 ronde), mengubah file lewat diff
+  Accept/Reject, dan menjalankan perintah terminal lewat `[RUN: ...]`
+  dengan konfirmasi user (perintah baca saja auto-jalan kalau toggle
+  ON; perintah berbahaya selalu minta izin + ditandai merah). @folder
+  mention melampirkan struktur folder sebagai chip.
+- **Regresi terminal diperbaiki**: semua kegagalan terminal kini tampil
+  sebagai teks error jelas di panel + Output (bukan panel kosong);
+  Ctrl+` ala VS Code (pindah ke tab terminal, bukan menutup panel);
+  thread reader Rust tidak lagi mati saat emit gagal.
 - **Bug diperbaiki**: Markdown jawaban AI tidak pernah tampil mentah lagi
   (marked.js eager + probe + renderer fallback bawaan); model picker baru
   (menu gelap, model aktif jelas di header AI + status bar); terminal
@@ -73,7 +87,7 @@ Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
 
 ## Instalasi (Windows 11)
 
-1. Download `LuminaCode-v2.6.1.12.2026-windows-portable.zip` dari
+1. Download `LuminaCode-v2.7.12.2026-windows-portable.zip` dari
    [Releases](../../releases) (atau dari artifact CI).
 2. Ekstrak, jalankan `LuminaCode.exe` — tanpa install, tanpa admin.
 3. Syarat: WebView2 (sudah bawaan Windows 11).
