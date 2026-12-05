@@ -1901,6 +1901,9 @@ fn main() {
                                 },
                             );
                         }
+                        // DragDropEvent non-exhaustive — varian baru di
+                        // Tauri mendatang tidak boleh merusak build.
+                        _ => {}
                     }
                 });
             }
