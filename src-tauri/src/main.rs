@@ -20,7 +20,7 @@ use discord_rich_presence::{
     activity::{Activity, Timestamps},
     DiscordIpc, DiscordIpcClient,
 };
-use tauri::DragDropEvent;
+use tauri::{DragDropEvent, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Debug, Serialize)]
@@ -1840,7 +1840,7 @@ fn discord_rpc_update(
 #[derive(Debug, Clone, Serialize)]
 struct OsDragPayload {
     paths: Vec<String>,
-    position: Option<[i32; 2]>,
+    position: Option<[f64; 2]>,
 }
 
 fn os_drag_paths(paths: &[std::path::PathBuf]) -> Vec<String> {
@@ -1856,8 +1856,15 @@ fn main() {
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 let w = win.clone();
-                win.on_drag_drop_event(move |event| {
-                    match event {
+                // Tauri 2: drag-drop OS datang lewat WindowEvent::DragDrop
+                // (bukan on_drag_drop_event — method itu tidak ada di
+                // WebviewWindow versi ini). Posisi dalam f64 (physical px).
+                win.on_window_event(move |event| {
+                    let ev = match event {
+                        WindowEvent::DragDrop(e) => e,
+                        _ => return,
+                    };
+                    match ev {
                         DragDropEvent::Enter { paths, position } => {
                             let _ = w.emit(
                                 "os-drag-enter",
