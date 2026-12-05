@@ -159,9 +159,11 @@ setTimeout(function () {
           <h3>9router</h3>
           <label>Base URL</label>
           <input id="set-baseurl" type="text" placeholder="http://localhost:20128/v1" spellcheck="false">
+          <div id="set-baseurl-warn" class="hint" style="color:#f0a35e;display:none"></div>
           <div class="hint">Contoh: alamat 9router kamu + <code>/v1</code>. Bukan IP publik kalau bisa — pakai Tailscale / localhost.</div>
           <label>API Key</label>
           <input id="set-apikey" type="password" placeholder="API key 9router (kosong = tanpa key)" spellcheck="false">
+          <div class="hint">API key disimpan sebagai teks biasa di localStorage di mesin ini (folder data aplikasi). Siapa pun yang bisa membuka profil Windows kamu bisa membacanya — jangan pakai key yang sama dengan layanan lain.</div>
           <label>Model</label>
           <select id="set-model"></select>
           <button id="btn-test-conn">Tes Koneksi</button>
@@ -448,7 +450,11 @@ setTimeout(function () {
 <!-- Popup menu generik (terminal + / menu konteks chat) -->
 <div id="popup-menu" class="menu-dropdown hidden" style="position:fixed"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
+<!-- v2.8.2 (P0 boot): loader Monaco TIDAK LAGI di sini sebagai tag
+     <script> sinkron — fetch CDN yang menggantung memblokir parsing
+     sehingga main.js tidak pernah jalan (layar putih + overlay
+     boot-error sticky). Loader dimuat dinamis dari initMonaco() dengan
+     timeout; kalau gagal, editor-fallback tampil dan app tetap jalan. -->
 <script src="main.js"></script>
 </body>
 </html>

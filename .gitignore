@@ -2,3 +2,5 @@ tests/node_modules/
 *.zip
 dist/
 dist-v*/
+QA-REPORT-linux.md
+qa-shots/

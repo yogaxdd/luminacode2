@@ -1,15 +1,15 @@
-# LuminaCode v2.8.1.12.2026
+# LuminaCode v2.8.2.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.8.1.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.8.1+2026` karena Cargo (semver) menolak
-`2.8.1.12.2026` (empat komponen) — build metadata `+2026` adalah cara
+**Versi tampil: `2.8.2.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.8.2+2026` karena Cargo (semver) menolak
+`2.8.2.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
-welcome page, About) yang tampil tetap `2.8.1.12.2026` persis seperti
+welcome page, About) yang tampil tetap `2.8.2.12.2026` persis seperti
 yang diminta.
 
 **Referensi tampilan: [vscode.dev](https://vscode.dev)** (VS Code for the
@@ -37,7 +37,7 @@ Jangan campur file ke repo itu.
 Tes jsdom di `tests/` membuktikan perbaikan bug v2.6 tanpa butuh Windows:
 
 ```
-cd tests && npm install && node run-tests.mjs   # 47 tes
+cd tests && npm install && node run-tests.mjs   # 84 tes
 # + node mcp-protocol-test.mjs  (7 tes protokol MCP, server tes sungguhan)
 # + cargo test --offline (di src-tauri, modul mcp.rs — butuh node untuk server tes)
 ```
@@ -51,6 +51,15 @@ diff, empty state, Conversations, lampiran, Quick Open, **Agent Mode
 IntelliSense keyword, New File inline, F2 Rename, context menu Explorer,
 drag tab ke folder, Ctrl+Shift+`, Discord default, MCP, Auto-apply AI
 (ON/OFF + Urungkan)**.
+
+## Yang baru di v2.8.2.12.2026
+
+Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
+
+- **Terminal BISA DIBUKA (hotfix P0, temuan QA Linux)**: akar penyebab terbukti — loader Monaco mendefinisikan AMD `define`, UMD `xterm.js` mendaftar sebagai modul AMD sehingga `window.Terminal` tidak pernah ter-set. Sekarang xterm/marked dimuat lewat `loadUmdScript()` (eksekusi sinkron dengan `define` di-shadow) — terminal dan Markdown `marked.js` kebal dari tabrakan AMD.
+- **App tetap boot kalau CDN Monaco tidak terjangkau**: tag `<script>` CDN sinkron dihapus; loader dimuat dinamis + timeout; `waitSeconds: 10` supaya error benar-benar muncul; overlay boot-error tidak lagi sticky.
+- **Command Palette**: ArrowDown/ArrowUp + Enter menjalankan item terpilih (sebelumnya selalu items[0]).
+- **Keamanan (audit, SECURITY-AUDIT.md)**: sanitizer AI diperkuat, perintah eksfiltrasi (`curl`/`wget`/`certutil`/kode Python `urllib`/`requests`) selalu minta izin + merah, file secret (`.env`/`*.pem`/credentials) tidak terkirim ke AI tanpa konfirmasi, peringatan `http://` bukan-localhost di Settings, Live Preview anti-traversal teruji, DevTools tidak bisa dibuka di build release.
 
 ## Yang baru di v2.8.1.12.2026
 

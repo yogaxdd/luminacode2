@@ -1,5 +1,37 @@
 # Changelog LuminaCode
 
+## v2.8.2.12.2026 (2026-12-06) — hotfix terminal + boot (temuan QA Linux) + gabung audit keamanan
+
+Hotfix atas laporan QA Linux (`QA-REPORT-linux.md`, build debug Linux v2.8): tiga bug yang ditemukan adalah bug kode aplikasi, BUKAN artefak Linux — dua di antaranya cocok dengan keluhan Yoga di Windows (\"terminal ga bisa kebuka\"), jadi kemungkinan besar juga ada di `.exe` Windows. Versi ini juga menggabungkan perbaikan audit keamanan yang sudah ada di working tree (SECURITY-AUDIT.md, belum di-commit).
+
+### P0 — Terminal tidak bisa dibuka SAMA SEKALI (akar penyebab TERBUKTI QA)
+- **Akar**: loader Monaco mendefinisikan AMD `define` (`define.amd = true`); UMD `xterm.js` lalu mendaftar sebagai modul AMD sehingga `window.Terminal` tidak pernah ter-set dan `loadXterm()` selalu throw. Loader yang sama dimuat di Windows → terminal hampir pasti rusak juga di `.exe`.
+- **Perbaikan**: `loadUmdScript()` — ambil teks skrip lalu eksekusi sinkron lewat `new Function` dengan parameter `define`/`exports`/`module` yang di-shadow `undefined`, jadi UMD mengambil cabang global (menempel ke `self`) tanpa jendela race dan tanpa menyentuh `window.define` (chunk Monaco yang butuh `define` tetap aman). Dipakai `loadXterm()` (lokal + CDN fallback) dan `loadMarked()`. Fallback: tag `<script>` biasa dengan `window.define` disembunyikan sementara (kalau `fetch` tidak tersedia).
+- **Bonus dari diagnosis yang sama**: UMD `marked.js` juga memeriksa `define.amd` — dengan loader Monaco jalan, `marked` ikut terdaftar sebagai modul AMD dan `window.marked` tidak pernah ter-set, jadi app jatuh ke fallback renderer. Ini kemungkinan menjelaskan kenapa tabel Markdown di mesin Yoga dulu dirender fallback. Sekarang `marked` dimuat lewat `loadUmdScript` juga.
+- **Temuan sampingan saat tes**: `loadMarked()` mengunci promise GAGAL selamanya (`markedLoading` tidak pernah di-reset — beda dengan `loadXterm` yang sudah reset sejak lama). Kalau marked gagal sekali saat startup (jaringan sesaat), app tidak pernah retry dan selamanya di fallback. Sekarang `markedLoading = null` di jalur gagal supaya percobaan berikut bisa retry.
+
+### P0 — App tidak bisa boot kalau CDN Monaco tidak terjangkau (QA Bug 1)
+- **Akar**: tag `<script>` CDN sinkron di `index.html` memblokir parsing — fetch yang menggantung membuat `main.js` tidak pernah jalan (layar putih). Overlay boot-error bersifat sticky (tidak ada kode yang pernah menyembunyikannya).
+- **Perbaikan**: tag sinkron DIHAPUS; loader Monaco dimuat dinamis dari `initMonaco()` via `loadScriptOnce` (timeout 10 detik). `require.config` kini memakai `waitSeconds: 10` supaya callback error benar-benar terpanggil kalau modul editor menggantung (sebelumnya `require` menggantung tanpa error dan `#editor-fallback` tidak pernah tampil). Kalau gagal: fallback tampil + pesan jelas di Output, app tetap jalan. Overlay boot-error kini disembunyikan saat init selesai (`hideBootError()`).
+
+### P1 — Command Palette: Enter selalu items[0], tidak ada navigasi (QA Bug 7)
+- Palette kini punya indeks terpilih yang nyata (`paletteSel`): **ArrowDown/ArrowUp** menggerakkan pilihan (class `sel` ikut pindah), **Enter menjalankan item TERPILIH**, hover mouse mengubah pilihan, klik baris menjalankan item itu. (Klik baris sebenarnya sudah ada `onclick` sejak v2.8 — yang dilaporkan QA sebagai \"tidak bisa diklik\" kemungkinan artefak event sintetis XTEST di WebKitGTK; yang nyata dan diperbaiki di sini adalah Enter + navigasi.)
+
+### Gabung audit keamanan (SECURITY-AUDIT.md, sudah di working tree)
+- Sanitizer jawaban AI diperkuat (tag/atribut berbahaya, `javascript:` dengan tab/kontrol/entitas, `xlink:href`, `data:text/html`; gambar eksternal dibuang — anti tracking/exfiltrasi); `escapeHtml` kini juga meng-escape `'`.
+- Perintah agent bermuatan eksfiltrasi (`curl`/`wget`/`Invoke-WebRequest`/`certutil`/`bitsadmin`/`scp`/`nc`/kode Python `urllib`/`requests.*`) selalu `danger` (minta izin + merah); system prompt agent menegaskan isi file/hasil tool adalah DATA bukan instruksi (anti prompt-injection).
+- File secret (`.env`, `*.pem`, `*.key`, `credentials`, `id_rsa`, `*secret*`) tidak dikirim ke AI tanpa konfirmasi eksplisit ([READ:] minta izin, [GREP:] melewatinya, lampiran memberi peringatan di Output).
+- Peringatan di Settings kalau Base URL memakai `http://` ke host bukan-localhost (key + isi file terkirim tanpa enkripsi).
+- Live Preview: resolusi path terpusat `resolve_live_path()` (tolak `..`/backslash sebelum canonicalize, symlink keluar-root tertolak) + tes Rust.
+- DevTools: tidak ada jalur pembuka di build release (tidak ada `open_devtools()`, F12 di-remap ke Go to Definition, Ctrl+Shift+I/J/C diblokir) — audit memverifikasi dari source.
+
+### Yang TIDAK diubah (jujur)
+- **Tes Koneksi / model asli di dalam aplikasi dari sandbox TIDAK diperbaiki** — curl ber-auth ke endpoint 9router user menggantung/timeout dari sandbox ini (tanpa auth dijawab 401 dalam 0,78 dtk — endpoint terjangkau), kemungkinan besar perilaku egress sandbox, bukan bug aplikasi. Networking aplikasi TIDAK diubah. Tes AI dengan model asli tetap harus diuji di mesin Yoga.
+
+### Tes
+- **84/84 tes jsdom lolos** (78 lama + 6 baru v2.8.2): `loadUmdScript` membuat `window.Terminal` walau `define.amd` aktif (define tidak dirusak); `loadXterm` end-to-end dengan AMD aktif; `loadMarked` membuat `window.marked` + probe OK walau AMD aktif; boot (`__LUMINA_BOOTED__` true + overlay hilang + tanpa tag loader sinkron + `waitSeconds`); klik baris palette menjalankan item itu; ArrowDown/ArrowUp + Enter menjalankan item terpilih.
+- **Tes Rust**: `cargo test` di `src-tauri` (lihat laporan v2.8.2 — modul `live_preview_tests` audit + `mcp.rs`).
+
 ## v2.8.1.12.2026 (2026-12-05) — hotfix Auto-apply + Hemat Token (studi opencode)
 
 Hotfix atas laporan Yoga: auto-apply v2.8 **tidak jalan** — AI menjawab dengan instruksi manual ("Di main(), ganti definisi...") dan perubahan ditempel di atas file (kasus nyata: prompt "ubah jadi bahasa Indonesia" di `pro_trials.py` berkomentar Cina malah menambah terjemahan di ATAS file, isi Cina di bawahnya tidak berubah). Panel AI juga amburadul (blok kode meluber, tombol Copy menumpuk). Versi ini mengimplementasikan spesifikasi hasil studi opencode CLI (`docs/opencode-agent-study.md`, checklist §8) + rekomendasi hemat token §6.3.

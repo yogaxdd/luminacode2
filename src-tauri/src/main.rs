@@ -1658,6 +1658,101 @@ fn live_respond(mut stream: TcpStream, status: &str, content_type: &str, body: &
     let _ = stream.flush();
 }
 
+/// v2.8.2 (SECURITY): resolusi path Live Preview — pure, teruji.
+/// Kembalikan Ok(path kanonik di dalam root) atau Err(status HTTP):
+/// 403 = traversal (`..`, absolut, backslash), 404 = tidak ada/bukan file.
+/// Pertahanan berlapis: (1) tolak segmen `..` dan backslash SEBELUM
+/// canonicalize, (2) canonicalize lalu `starts_with(root)` — symlink di
+/// dalam root yang menunjuk ke luar juga tertolak. Root HARUS sudah
+/// canonical (live_preview_start melakukan itu); di sini di-canonicalize
+/// lagi defensif supaya fungsi ini aman dipanggil dari mana pun.
+fn resolve_live_path(root: &Path, raw_path: &str) -> Result<std::path::PathBuf, u16> {
+    let canon_root = root.canonicalize().map_err(|_| 404u16)?;
+    let decoded = url_decode(raw_path);
+    let rel = decoded.trim_start_matches('/').split('?').next().unwrap_or("");
+    let mut target = canon_root.clone();
+    if !rel.is_empty() {
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            // Backslash adalah pemisah path di Windows — segmen yang
+            // mengandungnya (mis. `..%5c..%5csecret`) tidak pernah sah
+            // sebagai nama file tunggal; tolak sebelum PathBuf sempat
+            // menafsirkannya sebagai pemisah.
+            if seg == ".." || seg.contains('\\') {
+                return Err(403);
+            }
+            target.push(seg);
+        }
+    }
+    if target.is_dir() {
+        target.push("index.html");
+    }
+    let canon = target.canonicalize().map_err(|_| 404u16)?;
+    if !canon.starts_with(&canon_root) || !canon.is_file() {
+        return Err(404);
+    }
+    Ok(canon)
+}
+
+#[cfg(test)]
+mod live_preview_tests {
+    use super::*;
+    use std::fs as test_fs;
+
+    fn setup() -> std::path::PathBuf {
+        // Tanpa crate tempdir: pakai folder unik di std::env::temp_dir().
+        let base = std::env::temp_dir().join(format!(
+            "lumina-lp-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        test_fs::create_dir_all(base.join("sub")).unwrap();
+        test_fs::write(base.join("index.html"), "<h1>hi</h1>").unwrap();
+        test_fs::write(base.join("sub").join("page.html"), "sub").unwrap();
+        test_fs::write(base.join("sub").join("index.html"), "sub-index").unwrap();
+        base
+    }
+
+    #[test]
+    fn traversal_ditolak() {
+        let root = setup();
+        // `..` mentah, ter-encode sekali, ter-encode sebagai %2f, backslash.
+        // Semua harus 403 — penolakan terjadi SEBELUM canonicalize, jadi
+        // tidak tergantung apakah file di luar root benar-benar ada.
+        for p in [
+            "/../lumina-lp-outside.txt",
+            "/%2e%2e/lumina-lp-outside.txt",
+            "/%2e%2e%2flumina-lp-outside.txt",
+            "/..%2flumina-lp-outside.txt",
+            "/sub/../../lumina-lp-outside.txt",
+            "/..%5clumina-lp-outside.txt",
+            "/..\\lumina-lp-outside.txt",
+        ] {
+            assert_eq!(resolve_live_path(&root, p), Err(403), "lolos: {p}");
+        }
+        // Symlink di dalam root yang menunjuk ke luar → 404 (bukan 200).
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join("lumina-lp-outside-secret.txt");
+            test_fs::write(&outside, "rahasia").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("link.html")).unwrap();
+            assert_eq!(resolve_live_path(&root, "/link.html"), Err(404));
+            let _ = test_fs::remove_file(&outside);
+        }
+        // File sah tetap bisa diakses; direktori → index.html; query diabaikan.
+        assert!(resolve_live_path(&root, "/index.html").is_ok());
+        assert!(resolve_live_path(&root, "/sub/page.html").is_ok());
+        assert!(resolve_live_path(&root, "/sub/").is_ok());
+        assert!(resolve_live_path(&root, "/index.html?x=1").is_ok());
+        assert_eq!(resolve_live_path(&root, "/tidak-ada.html"), Err(404));
+        let _ = test_fs::remove_dir_all(&root);
+    }
+}
+
 fn handle_live_conn(mut stream: TcpStream, root: &Path) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = [0u8; 16384];
@@ -1680,36 +1775,19 @@ fn handle_live_conn(mut stream: TcpStream, root: &Path) {
         live_respond(stream, "200 OK", "text/plain", v.as_bytes());
         return;
     }
-    let decoded = url_decode(raw_path);
-    let rel = decoded.trim_start_matches('/').split('?').next().unwrap_or("");
-    let mut target = root.to_path_buf();
-    if !rel.is_empty() {
-        for seg in rel.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                live_respond(stream, "403 Forbidden", "text/plain", b"Akses di luar root project dilarang.");
-                return;
-            }
-            target.push(seg);
-        }
-    }
-    if target.is_dir() {
-        target.push("index.html");
-    }
-    // canonicalize + starts_with: cegah path traversal.
-    let canon = match target.canonicalize() {
+    // v2.8.2: resolusi path terpusat di resolve_live_path() (teruji) —
+    // traversal -> 403, tidak ada/bukan file -> 404.
+    let canon = match resolve_live_path(root, raw_path) {
         Ok(c) => c,
+        Err(403) => {
+            live_respond(stream, "403 Forbidden", "text/plain", b"Akses di luar root project dilarang.");
+            return;
+        }
         Err(_) => {
             live_respond(stream, "404 Not Found", "text/plain", b"File tidak ditemukan.");
             return;
         }
     };
-    if !canon.starts_with(root) || !canon.is_file() {
-        live_respond(stream, "404 Not Found", "text/plain", b"File tidak ditemukan.");
-        return;
-    }
     let bytes = match fs::read(&canon) {
         Ok(b) => b,
         Err(_) => {
