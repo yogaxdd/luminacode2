@@ -23,6 +23,9 @@ use discord_rich_presence::{
 use tauri::{DragDropEvent, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
+// v2.8: MCP (Model Context Protocol) — transport stdio, lihat mcp.rs.
+mod mcp;
+
 #[derive(Debug, Serialize)]
 struct DirEntry {
     name: String,
@@ -816,6 +819,110 @@ fn create_dir(path: String) -> Result<String, String> {
     }
     fs::create_dir_all(p).map_err(|e| format!("Gagal buat folder: {e}"))?;
     Ok(p.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// v2.8 — Operasi file Explorer: pindah/rename, salin, hapus, reveal.
+// Dipakai drag tab -> folder, Cut/Copy/Paste, F2 Rename (inline), Delete.
+// ---------------------------------------------------------------------------
+
+/// Pindah / rename file atau folder. fs::rename gagal lintas drive/partisi
+/// (Windows) — fallback: salin rekursif lalu hapus sumber.
+#[tauri::command]
+fn move_path(from: String, to: String) -> Result<String, String> {
+    let src = Path::new(&from);
+    let dst = Path::new(&to);
+    if !src.exists() {
+        return Err(format!("Path tidak ditemukan: {from}"));
+    }
+    if dst.exists() {
+        return Err(format!("Tujuan sudah ada: {to}"));
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(format!("Folder tujuan tidak ada: {}", parent.display()));
+        }
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(to),
+        Err(_) => {
+            // Lintas volume: salin lalu hapus.
+            copy_path_inner(src, dst)?;
+            delete_path_inner(src)?;
+            Ok(to)
+        }
+    }
+}
+
+fn copy_path_inner(src: &Path, dst: &Path) -> Result<(), String> {
+    if src.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| format!("Gagal salin folder: {e}"))?;
+        let rd = fs::read_dir(src).map_err(|e| format!("Gagal baca folder: {e}"))?;
+        for en in rd {
+            let en = en.map_err(|e| format!("Gagal baca folder: {e}"))?;
+            copy_path_inner(&en.path(), &dst.join(en.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("Gagal buat folder: {e}"))?;
+            }
+        }
+        fs::copy(src, dst).map_err(|e| format!("Gagal salin file: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Salin file atau folder (rekursif) — dipakai Paste setelah Copy.
+#[tauri::command]
+fn copy_path(from: String, to: String) -> Result<String, String> {
+    let src = Path::new(&from);
+    let dst = Path::new(&to);
+    if !src.exists() {
+        return Err(format!("Path tidak ditemukan: {from}"));
+    }
+    if dst.exists() {
+        return Err(format!("Tujuan sudah ada: {to}"));
+    }
+    copy_path_inner(src, dst)?;
+    Ok(to)
+}
+
+fn delete_path_inner(p: &Path) -> Result<(), String> {
+    if p.is_dir() {
+        fs::remove_dir_all(p).map_err(|e| format!("Gagal hapus folder: {e}"))
+    } else {
+        fs::remove_file(p).map_err(|e| format!("Gagal hapus file: {e}"))
+    }
+}
+
+/// Hapus file atau folder (rekursif) — dipakai Delete di context menu.
+#[tauri::command]
+fn delete_path(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err(format!("Path tidak ditemukan: {path}"));
+    }
+    delete_path_inner(p)
+}
+
+/// Buka lokasi file/folder di File Explorer Windows (pilih file-nya).
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .args(["/select,", &path])
+            .spawn()
+            .map_err(|e| format!("Gagal buka File Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("Reveal in File Explorer hanya didukung di Windows.".into())
+    }
 }
 
 /// Baca cabang git aktif dari `.git/HEAD` di folder proyek.
@@ -1916,6 +2023,14 @@ fn main() {
             read_text_file,
             write_text_file,
             create_dir,
+            move_path,
+            copy_path,
+            delete_path,
+            reveal_in_explorer,
+            mcp::mcp_connect,
+            mcp::mcp_call,
+            mcp::mcp_disconnect,
+            mcp::mcp_status,
             pick_folder,
             pick_file,
             pick_save,

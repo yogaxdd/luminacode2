@@ -1,15 +1,15 @@
-# LuminaCode v2.7.1.12.2026
+# LuminaCode v2.8.12.2026
 
 Clone VS Code ringan untuk **Windows**, dibangun dengan **Tauri 2 + Rust**.
 Alasan dibuat: Google Antigravity terlalu berat di laptop Windows Yoga (LOQ).
 Target: jauh lebih ringan dari Electron — backend Rust + WebView2 bawaan
 Windows, bukan Chromium yang dibawa sendiri.
 
-**Versi tampil: `2.7.1.12.2026`.** Versi mesin di `Cargo.toml` /
-`tauri.conf.json` adalah `2.7.1+2026` karena Cargo (semver) menolak
+**Versi tampil: `2.8.12.2026`.** Versi mesin di `Cargo.toml` /
+`tauri.conf.json` adalah `2.8.12+2026` karena Cargo (semver) menolak
 `2.7.1.12.2026` (empat komponen) — build metadata `+2026` adalah cara
 semver yang sah untuk menyimpan angka tahunnya. Di dalam app (menu bar,
-welcome page, About) yang tampil tetap `2.7.1.12.2026` persis seperti
+welcome page, About) yang tampil tetap `2.8.12.2026` persis seperti
 yang diminta.
 
 **Referensi tampilan: [vscode.dev](https://vscode.dev)** (VS Code for the
@@ -37,7 +37,9 @@ Jangan campur file ke repo itu.
 Tes jsdom di `tests/` membuktikan perbaikan bug v2.6 tanpa butuh Windows:
 
 ```
-cd tests && npm install && node run-tests.mjs   # 35 tes
+cd tests && npm install && node run-tests.mjs   # 47 tes
+# + node mcp-protocol-test.mjs  (7 tes protokol MCP, server tes sungguhan)
+# + cargo test --offline (di src-tauri, modul mcp.rs — butuh node untuk server tes)
 ```
 
 Mencakup: Markdown AI ke-render (marked asli + fallback bawaan),
@@ -45,7 +47,22 @@ tutup tab terakhir mengosongkan editor, Ctrl+W, Ctrl+L, model picker,
 diff, empty state, Conversations, lampiran, Quick Open, **Agent Mode
 (tree folder, loop READ, traversal ditolak, toggle OFF), RUN terminal
 (klasifikasi, auto-allow, konfirmasi berbahaya), dan regresi terminal
-(event hilang, Ctrl+`, term_start gagal)**.
+(event hilang, Ctrl+`, term_start gagal)**, plus v2.8: **Recent modal,
+IntelliSense keyword, New File inline, F2 Rename, context menu Explorer,
+drag tab ke folder, Ctrl+Shift+`, Discord default, MCP, Auto-apply AI
+(ON/OFF + Urungkan)**.
+
+## Yang baru di v2.8.12.2026
+
+Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
+
+- **Auto-apply perubahan AI (default ON)**: perubahan kode dari AI langsung masuk ke file tanpa klik Apply, dengan garis hijau/merah di editor + bar "AI mengubah <file> — Urungkan / Lihat diff". Toggle di panel AI / Settings → AI Agent. Hanya file di dalam folder project; pertanyaan biasa tidak pernah auto-apply.
+- **Discord Rich Presence ON + Client ID bawaan `1578783680875466833`** (Application "LuminaCode" milik Yoga).
+- **Explorer ala VS Code**: F2 Rename inline, New File/Folder inline tanpa popup `prompt()`, context menu lengkap (Open to the Side, Reveal in File Explorer, Open in Integrated Terminal, Cut/Copy/Paste, Copy Path, Rename, Delete, Add to AI Chat), drag tab editor ke folder.
+- **Recent Projects (Ctrl+R) diperbaiki**: ikon folder raksasa (tanpa width/height + tanpa CSS `.folder-ico`) kini 16px; baris nama + path, keyboard ArrowUp/Down + Enter.
+- **IntelliSense muncul & cepat**: kata kunci per bahasa (`from`, `import`, `def`, `const`, ...), filter prefix, `tabCompletion: 'on'` (Tab menerima saran), delay 10ms.
+- **Ctrl+Shift+` diperbaiki**: akar masalah `e.key` = `'~'` saat Shift ditekan — kini pakai `e.code === 'Backquote'` (sama untuk Ctrl+Shift+5).
+- **MCP stdio**: Settings → MCP Servers — server MCP (command + args + env) di-`initialize` + `tools/list`; Agent Mode memanggil tool lewat `[MCP: server.tool {...}]` (selalu minta izin). HTTP/SSE belum di v2.8.
 
 ## Yang baru di v2.7.1.12.2026
 
@@ -95,7 +112,7 @@ Lihat [CHANGELOG.md](CHANGELOG.md) untuk daftar lengkap. Ringkasnya:
 
 ## Instalasi (Windows 11)
 
-1. Download `LuminaCode-v2.7.1.12.2026-windows-portable.zip` dari
+1. Download `LuminaCode-v2.8.12.2026-windows-portable.zip` dari
    [Releases](../../releases) (atau dari artifact CI).
 2. Ekstrak, jalankan `LuminaCode.exe` — tanpa install, tanpa admin.
 3. Syarat: WebView2 (sudah bawaan Windows 11).

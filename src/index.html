@@ -177,6 +177,20 @@ setTimeout(function () {
           <div class="hint">IntelliSense jalan sepenuhnya di dalam Monaco — tanpa language server terpisah, jadi tetap ringan. Matikan kalau mau editor paling hemat RAM.</div>
           <h3>AI Agent</h3>
           <label class="chk"><input type="checkbox" id="set-autoallow-readonly" checked> Auto-izinkan perintah baca saja (Agent Mode: ls/dir, cat/type, git status/log/diff jalan tanpa konfirmasi; perintah lain + perintah berbahaya selalu minta izin)</label>
+          <label class="chk"><input type="checkbox" id="set-autoapply" checked> Auto-apply perubahan AI (blok kode dari jawaban AI langsung ditulis ke file aktif, tanpa klik Apply; ada tombol Urungkan di atas editor)</label>
+          <h3>MCP Servers (Model Context Protocol)</h3>
+          <div class="hint">Server MCP stdio (command + args + env). App menjalankan server sebagai child process, lalu initialize + tools/list; Agent Mode bisa memanggil tool lewat blok <code>[MCP: server.tool {...}]</code> (selalu minta izin dulu). Server yang gagal connect tampil status error di bawah, bukan crash. HTTP/SSE belum didukung di v2.8 (stdio dulu).</div>
+          <div id="mcp-list"></div>
+          <label>Nama server</label>
+          <input id="mcp-name" type="text" placeholder="mis. filesystem-lokal" spellcheck="false">
+          <label>Command</label>
+          <input id="mcp-command" type="text" placeholder="node / python / npx ..." spellcheck="false">
+          <label>Args (pisah spasi)</label>
+          <input id="mcp-args" type="text" placeholder="mis. C:\mcp\server.js --port 3000" spellcheck="false">
+          <label>Env (satu KEY=VALUE per baris)</label>
+          <textarea id="mcp-env" rows="2" placeholder="API_KEY=xxx" spellcheck="false"></textarea>
+          <button id="btn-mcp-add">Tambah Server MCP</button>
+          <div id="mcp-status" class="hint"></div>
           <h3>Discord Rich Presence</h3>
           <label class="chk"><input type="checkbox" id="set-discord-rpc"> Discord Rich Presence (tampilkan aktivitas ngoding di Discord: "Editing main.py" + "di VulnHunter")</label>
           <label>Discord Client ID</label>
@@ -192,6 +206,7 @@ setTimeout(function () {
 
     <!-- Editor tengah -->
     <div id="main">
+      <div id="ai-autoapply-bar" class="hidden"><span id="ai-autoapply-text"></span><span class="spacer"></span><button id="btn-aa-undo" title="Kembalikan file ke isi sebelum edit AI">Urungkan</button><button id="btn-aa-diff" title="Lihat diff merah/hijau perubahan AI">Lihat diff</button><button id="btn-aa-close" title="Tutup bar ini (dekorasi diff ikut hilang)">×</button></div>
       <div id="tabbar"></div>
       <div id="breadcrumbs"><span id="crumbs">No file opened</span><span class="spacer"></span><button id="btn-md-preview" class="crumb-btn hidden" title="Open Preview to the Side"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button><button id="btn-split" class="crumb-btn" title="Split Editor Right (Ctrl+\)"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="5.5" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="2.5" width="5.5" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button><button id="btn-toggle-secondary" class="crumb-btn" title="Toggle Secondary Side Bar"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.6 4.9 4.9 1.6-4.9 1.6L8 14.5l-1.6-4.9-4.9-1.6 4.9-1.6z" fill="currentColor"/></svg></button></div>
       <div id="editor-wrap">
@@ -226,7 +241,7 @@ setTimeout(function () {
             <h3>Walkthroughs</h3>
             <div class="welcome-card"><b>Get Started with LuminaCode</b><p>Buka folder, ketik, dan tanya AI di panel kanan — panduan singkat.</p><button class="welcome-row" id="w-walk-start"><span>Mulai</span></button></div>
             <div class="welcome-card"><b>Keyboard Shortcuts</b><p>Ctrl+Shift+P semua perintah, Ctrl+L buka AI Chat, Ctrl+K Ctrl+T ganti tema, Ctrl+K Ctrl+O buka folder.</p><button class="welcome-row" id="w-walk-keys"><span>Lihat perintah</span></button></div>
-            <div class="welcome-card"><b>Yang baru di 2.7.12.2026</b><p>AI Agent: AI kini bisa melihat struktur folder project, membaca isi file sendiri (Agent Mode), dan menjalankan perintah terminal dengan izinmu ([RUN: ...]) — jawaban "isi folder apa aja" langsung dari project, tanpa copy-paste listing manual. Terminal juga diperbaiki: kegagalan kini tampil sebagai pesan error, bukan panel kosong.</p><button class="welcome-row" id="w-walk-whatsnew"><span>Lihat semua perintah</span></button></div>
+            <div class="welcome-card"><b>Yang baru di 2.8.12.2026</b><p>Auto-apply AI (default ON): perubahan kode dari AI langsung masuk ke file tanpa klik Apply, dengan garis hijau/merah di editor + tombol Urungkan. Discord Rich Presence kini ON dengan Client ID bawaan. Explorer ala VS Code: F2 Rename, New File/Folder inline (tanpa popup), context menu lengkap, drag tab ke folder. IntelliSense lebih cepat (kata kunci + Tab). Terminal baru Ctrl+Shift+` diperbaiki. Dukungan MCP stdio di Settings.</p><button class="welcome-row" id="w-walk-whatsnew"><span>Lihat semua perintah</span></button></div>
           </div>
         </div>
         <div id="editor-fallback" class="hidden"><b>Monaco gagal dimuat (butuh internet — CDN jsDelivr).</b><br>Periksa koneksi, lalu restart app. Editor memakai Monaco dari CDN, sama seperti versi iPad.</div>
@@ -269,6 +284,7 @@ setTimeout(function () {
           <div class="ai-toggles">
             <label class="chk"><input type="checkbox" id="ai-include-tree" checked> Sertakan struktur folder</label>
             <label class="chk"><input type="checkbox" id="ai-agent-mode" checked> Agent Mode (AI bisa baca file)</label>
+            <label class="chk"><input type="checkbox" id="ai-autoapply" checked> Auto-apply perubahan AI (langsung tulis ke file, tanpa klik Apply)</label>
           </div>
           <div id="ai-chat-inputbox">
             <textarea id="ai-input" rows="3" placeholder="Ask anything, @ to mention, / for actions"></textarea>
@@ -300,7 +316,7 @@ setTimeout(function () {
       <span class="spacer"></span>
       <select id="term-shell" title="Shell default untuk terminal baru"><option value="powershell" selected>PowerShell</option><option value="cmd">cmd</option><option value="gitbash">Git Bash</option></select>
       <button id="btn-term-new" class="mini-btn" title="New Terminal (Ctrl+Shift+`)">+ New</button>
-      <button id="btn-term-new-menu" class="mini-btn" title="New Terminal — pilih profil">&#9662;</button>
+      <button id="btn-term-new-menu" class="mini-btn" title="New Terminal — pilih profil (Ctrl+Shift+`)">&#9662;</button>
       <button id="btn-term-kill" class="mini-btn" title="Kill Terminal">Kill</button>
       <button id="btn-term-restart" class="mini-btn" title="Restart terminal">Restart</button>
       <button id="btn-term-clear" class="mini-btn" title="Bersihkan terminal">Clear</button>

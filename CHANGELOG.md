@@ -1,5 +1,56 @@
 # Changelog LuminaCode
 
+## v2.8.12.2026 (2026-12-05)
+
+Discord RPC jalan dengan Client ID bawaan + **Auto-apply perubahan AI** (tanpa klik Apply) + Explorer ala VS Code (F2 Rename, New File/Folder inline, context menu lengkap, drag tab ke folder) + IntelliSense yang akhirnya muncul + Ctrl+Shift+` diperbaiki + dukungan MCP stdio.
+
+### Discord Rich Presence — Client ID bawaan
+- **Client ID default `1578783680875466833`** (Application "LuminaCode" milik Yoga, dari Discord Developer Portal — OAuth2 page) sudah terisi di Settings, dan **RPC aktif secara default (toggle ON)** karena user sudah meminta RPC jalan. User tetap bisa mengubah Client ID / mematikan toggle di Settings. Client ID bukan secret (tampil publik di portal) — aman di-hardcode sebagai default. **Client Secret tidak pernah ditulis ke mana pun.**
+- Instalasi lama yang menyimpan Client ID kosong (default v2.7.1) otomatis diisi default baru saat upgrade; toggle yang sengaja dimatikan user tidak diubah.
+
+### Auto-apply perubahan AI (tanpa klik Apply)
+- **Toggle "Auto-apply perubahan AI" di panel AI / Settings → AI Agent (default ON).** Saat ON, blok kode terbesar dari jawaban AI langsung ditulis ke file aktif (jalur tulis yang sama dengan Apply/Ctrl+S) — tanpa klik Apply. Saat OFF, perilaku lama (tombol Apply + preview diff merah/hijau + Accept/Reject per blok).
+- **Diff inline di editor**: baris yang ditambah diberi dekorasi hijau (latar + gutter), baris yang dihapus ditampilkan sebagai garis merah di gutter + hover berisi teks yang dihapus (pakai dekorasi Monaco — isi file tidak diubah jadi berantakan, diff hanya tampilan).
+- **Bar "AI mengubah <file> — Urungkan / Lihat diff"** di atas editor. **Urungkan** mengembalikan isi file persis seperti sebelum edit AI (selain Ctrl+Z biasa); **Lihat diff** membuka modal diff merah/hijau perubahan itu.
+- **Keamanan**: auto-apply hanya untuk file di DALAM folder project yang sedang dibuka (file di luar project dilewati + dicatat di Output); hanya jalan kalau prompt user bermaksud mengubah kode (kata kerja ubah/perbaiki/buat/tambah/hapus/...) — pertanyaan biasa (apa/kenapa/jelaskan) tidak pernah auto-apply; snapshot diambil dulu (File History) sebelum edit; setiap auto-apply tercatat di Output ("AI mengubah X: +n/−n baris"). Mekanisme yang sama dengan tombol Apply (blok disisipkan di posisi kursor), hanya saja otomatis.
+
+### Explorer ala VS Code
+- **F2 Rename**: klik file di Explorer lalu F2 → input rename inline di dalam baris tree (Enter konfirmasi, Esc batal); Rename juga ada di context menu. Rename memakai command Rust baru `move_path`; kalau file sedang terbuka di tab, tab ikut pindah path-nya (termasuk file di dalam folder yang di-rename).
+- **New File / New Folder tanpa popup**: `prompt()` untuk buat file/folder DIHAPUS — kini input inline di dalam tree (baris input muncul di folder yang dipilih, ketik nama, Enter buat, Esc batal; nama diakhiri `/` = folder). Folder tujuan = folder yang dipilih di tree, kalau tidak ada = root project.
+- **Context menu klik kanan (lengkap)**: Open, Open to the Side (split editor kanan), Reveal in File Explorer (command Rust baru), Open in Integrated Terminal (terminal + `cd` ke folder file), Cut, Copy, Paste, Copy Path, Copy Relative Path, Rename (F2), Delete (konfirmasi, tab yang terbuka ikut ditutup), Add to AI Chat (Ctrl+I). Command Rust baru: `move_path` (rename/pindah, fallback salin+hapus lintas drive), `copy_path` (rekursif), `delete_path` (rekursif), `reveal_in_explorer`.
+- **Drag & drop tab editor → folder Explorer**: seret tab ke folder di tree kiri (atau ke banner folder = root) → file dipindah (move) ke folder itu, tree + tab ter-update, indikator drop muncul di folder target saat drag. Drag & drop dari File Explorer Windows (v2.7.1) dan drop ke panel AI tidak rusak.
+
+### Recent Projects (Ctrl+R) — ikon raksasa diperbaiki
+- **Akar masalah** (dari pembacaan kode): `folderIconSvg()` TIDAK punya atribut width/height DAN tidak ada aturan CSS `.folder-ico` (hanya `.welcome-row .folder-ico` yang berskop sempit) — jadi SVG di modal Recent membesar mengikuti konten dan menutupi layar. Bug yang sama dengan ikon Quick Open di v2.6.1 (BUG 5), tapi di fungsi ikon yang berbeda sehingga lolos.
+- **Perbaikan**: width/height 16 eksplisit di `folderIconSvg()` + aturan CSS `.folder-ico { 16px }`. Modal juga ditulis ulang: ukuran wajar (max ~600px, `.palette-box` yang sudah ada), tiap baris berisi ikon 16px + NAMA folder (tebal) + path lengkap (dim, ellipsis), klik/Enter membuka, ArrowUp/Down menggeser pilihan, Esc menutup.
+
+### IntelliSense — akhirnya muncul & cepat
+- **Diagnosis dari pembacaan kode** (bukan tebakan): (1) Provider HANYA berisi snippet pemanggilan fungsi (`console.log`, `print`, ...) — TIDAK ADA kata kunci bahasa sama sekali. Mengetik `from` / `import` / `def` / `const` tidak cocok dengan snippet apa pun, dan `wordBasedSuggestions` hanya menawarkan kata yang SUDAH ADA di file terbuka — file baru/kosong = NOL saran, widget tidak pernah muncul, Tab tidak menerima apa pun. (2) Tab tidak menerima saran karena `tabCompletion` Monaco default `'off'` — Tab hanya bekerja kalau widget saran sedang terbuka. (3) Provider mengembalikan SELURUH daftar snippet tanpa filter prefix di setiap keystroke.
+- **Perbaikan**: daftar kata kunci per bahasa (Python/JS/TS/Rust/Java/Go/C/C++/shell/PowerShell — termasuk snippet `from … import …`, `import … from …`), provider memfilter berdasarkan prefix yang diketik, `tabCompletion: 'on'` (Tab menerima saran terbaik walau widget belum terbuka), `quickSuggestionsDelay: 10ms` (saran muncul <~300ms setelah ketik). Provider tetap terdaftar per bahasa seperti sebelumnya (bukan karena "belum terdaftar" — pendaftarannya sudah benar; yang hilang adalah isinya).
+
+### Terminal baru (Ctrl+Shift+`)
+- **Akar masalah**: dengan Shift, `e.key` = `'~'` (bukan `` ` ``) di layout US, jadi cabang lama (`e.key === '`'`) TIDAK PERNAH cocok — shortcut tidak pernah sampai ke `newTerminal()`. Hal yang sama menimpa Ctrl+Shift+5 (`e.key` = `'%'`).
+- **Perbaikan**: shortcut kini memakai `e.code === 'Backquote'` / `'Digit5'` (+ fallback `e.key` lama supaya tetap jalan). Menu Terminal + tooltip tombol "+ New" sudah menyebut Ctrl+Shift+` dan memang sudah benar — yang rusak hanya penanganan keydown-nya.
+
+### MCP (Model Context Protocol) — stdio
+- **Settings → MCP Servers**: tambah server MCP stdio (command + args + env). App menjalankan server sebagai child process Rust, melakukan `initialize` + `tools/list`, dan Agent Mode bisa memanggil tool lewat format yang sama dengan `[RUN: ...]` — AI meminta `[MCP: nama-server.nama-tool {...json...}]`, app menjalankan `tools/call` (selalu minta izin Izinkan/Tolak dulu, seperti RUN confirm) dan mengembalikan hasilnya ke AI. Blok `[MCP: ...]` tidak pernah tampil di jawaban final. System prompt memberitahu AI tool apa saja yang terhubung.
+- **Server gagal connect tampil status error di Settings (bukan crash)** — connect ulang otomatis saat startup untuk server yang tersimpan.
+- **HTTP/SSE BELUM masuk di v2.8** — hanya stdio. Transport HTTP/SSE butuh client SSE + handshake Streamable HTTP yang terlalu besar untuk rilis ini; direncanakan v2.9. UI Settings menyebut ini secara jujur.
+- **Tes sungguhan**: `tests/mcp-test-server.mjs` (server MCP Node asli: initialize, tools/list `echo`+`add`, tools/call) dites DUA arah — client Node (`tests/mcp-protocol-test.mjs`, 7 tes) dan client Rust (`cargo test` modul `mcp.rs`, 2 tes: tools/list + tools/call echo/add + connect command-tidak-ada gagal bukan crash). Tanpa dependensi baru — hanya `std::process` + `serde_json` yang sudah ada, tanpa runtime Node baru.
+
+### Tes
+- **47 tes jsdom lolos** (35 lama + 12 baru v2.8): modal Ctrl+R tampil wajar + keyboard, IntelliSense keyword `from` + tabCompletion, new file inline tanpa `prompt()`, rename F2, context menu lengkap, drag tab ke folder, Ctrl+Shift+` buka terminal baru (+ Ctrl+Shift+5 split), RPC aktif dengan Client ID bawaan, MCP parse/connect/agent-loop + connect gagal, auto-apply ON (tulis + dekorasi hijau + Urungkan) dan OFF (menunggu Apply).
+- **7 tes protokol MCP (Node) + 2 tes Rust (`cargo test` modul mcp.rs)** lolos melawan server MCP tes sungguhan.
+- **Belum terverifikasi**: tes di Windows 11 asli (lihat "Yang harus dites user" di bawah) — jsdom + `cargo test` tidak menggantikan tes di mesin Yoga.
+
+### Yang harus dites user (Windows 11 asli)
+1. Discord: jalankan LuminaCode + Discord desktop → status "Editing <file>" + "di <folder>" muncul di profil Discord; matikan toggle di Settings → status hilang.
+2. Auto-apply: prompt "perbaiki fungsi X" → kode berubah sendiri di editor + garis hijau + bar Urungkan; klik Urungkan → isi kembali seperti semula.
+3. Explorer: F2 rename file yang sedang terbuka (tab ikut ganti nama); klik kanan → menu lengkap; drag tab ke folder lain (file pindah di disk); New File tanpa popup.
+4. IntelliSense: ketik `from` di file Python kosong → saran `from … import …` muncul cepat, Tab menerima.
+5. Ctrl+Shift+` → terminal baru muncul; Ctrl+Shift+5 → split terminal.
+6. MCP: tambah server MCP stdio asli (mis. server MCP Node lokal) di Settings → status "Terhubung — N tool"; suruh AI memanggil tool-nya → dialog izin muncul → hasil kembali ke AI.
+
 ## v2.7.1.12.2026 (2026-12-05)
 
 Drag & Drop dari File Explorer Windows (ala VS Code) + Discord Rich Presence.

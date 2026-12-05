@@ -1,4 +1,4 @@
-/* LuminaCode 2.7.1.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
+/* LuminaCode 2.8.12.2026 — frontend (Tauri 2 + Monaco 0.52.2 via CDN).
    Referensi tampilan: vscode.dev (VS Code for the Web, tema default
    Dark Modern) + source microsoft/vscode (commit 7362e1a) — dipakai
    sebagai REFERENSI UI saja (layout, ukuran, warna, ikon, label),
@@ -30,12 +30,23 @@ const GPT_MODELS = [
 ];
 const DEFAULT_MODEL = 'cx/gpt-6-sol';
 function modelName(id) { const m = GPT_MODELS.find((x) => x.id === id); return m ? m.name : (id || '-'); }
+// v2.8: Client ID Discord bawaan (Application "LuminaCode" milik Yoga,
+// dari Discord Developer Portal — OAuth2 page). Client ID BUKAN secret
+// (tampil publik di portal), jadi aman di-hardcode sebagai default; user
+// tetap bisa mengubahnya di Settings. JANGAN PERNAH menulis Client Secret.
+const DEFAULT_DISCORD_CLIENT_ID = '1578783680875466833';
 const settings = Object.assign({
   baseUrl: '', apiKey: '', model: DEFAULT_MODEL,
   wordWrap: true, minimap: true, fontSize: 14, theme: 'dark-modern',
   autoSave: false, intellisense: true, autoAllowReadOnly: true,
-  discordRpc: false, discordClientId: '',
+  discordRpc: true, discordClientId: DEFAULT_DISCORD_CLIENT_ID,
+  autoApplyAi: true, mcpServers: [],
 }, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+// Migrasi: instalasi lama menyimpan discordClientId '' (default v2.7.1
+// kosong) — isi dengan default baru supaya RPC langsung jalan; user yang
+// sengaja mematikan RPC lewat toggle tetap OFF (toggle tidak diubah).
+if (!settings.discordClientId) settings.discordClientId = DEFAULT_DISCORD_CLIENT_ID;
+if (!Array.isArray(settings.mcpServers)) settings.mcpServers = [];
 if (!GPT_MODELS.some((m) => m.id === settings.model)) settings.model = DEFAULT_MODEL;
 function saveSettings() { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
 
@@ -203,7 +214,12 @@ function addRecentFolder(path) {
   renderRecentFolders();
 }
 function folderIconSvg() {
-  return '<svg class="folder-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="#dcb67a"/></svg>';
+  // v2.8 (BUG #2): width/height 16 eksplisit — sebelumnya SVG ini TIDAK
+  // punya ukuran dan TIDAK ada aturan CSS `.folder-ico` (hanya
+  // `.welcome-row .folder-ico`), jadi di modal Recent Projects ikon
+  // membesar mengikuti konten dan menutupi seluruh layar. Sama seperti
+  // perbaikan fileIconSvg di v2.6.1 (BUG 5).
+  return '<svg class="folder-ico" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.5 2h6.5a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="#dcb67a"/></svg>';
 }
 function renderRecentFolders() {
   const box = $('welcome-recent'); if (!box) return;
@@ -276,9 +292,7 @@ function initMonaco() {
       automaticLayout: true, minimap: { enabled: settings.minimap },
       fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
       tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
-      quickSuggestions: settings.intellisense,
-      wordBasedSuggestions: settings.intellisense ? 'allDocuments' : 'off',
-      suggestOnTriggerCharacters: settings.intellisense,
+      ...intelliEditorOptions(),
     });
     monacoReady = true;
     bindEditorChanges(editor, 'left');
@@ -426,6 +440,176 @@ const API_SNIPPETS = {
     ['foreach', 'foreach (${1:$x} in ${2:$items}) {\n\t$0\n}', 'foreach', 'snip'],
   ],
 };
+// v2.8 (BUG #3 — IntelliSense lambat/tidak muncul): DIAGNOSIS dari
+// pembacaan kode v2.7.1:
+//   (1) Provider HANYA berisi snippet pemanggilan fungsi (console.log,
+//       print, ...) — TIDAK ADA kata kunci bahasa sama sekali. Mengetik
+//       `from` / `import` / `def` / `const` tidak cocok dengan snippet
+//       apa pun, dan wordBasedSuggestions hanya menawarkan kata yang
+//       SUDAH ADA di file terbuka. File baru/kosong = NOL saran, widget
+//       tidak pernah muncul, Tab tidak menerima apa pun.
+//   (2) Tab tidak menerima saran karena `tabCompletion` Monaco default
+//       'off' — Tab hanya bekerja kalau widget saran sedang TERBUKA.
+//   (3) Provider mengembalikan SELURUH daftar snippet tanpa filter
+//       prefix di setiap keystroke (Monaco yang memfilter belakangan).
+// Perbaikan: daftar kata kunci per bahasa (dengan snippet `from…import`,
+// `import…`, dsb.), provider memfilter berdasarkan kata yang sedang
+// diketik, `tabCompletion: 'on'` (Tab menerima saran terbaik walau
+// widget belum terbuka), `quickSuggestionsDelay: 10` (saran <~300ms).
+const INTELLI_KEYWORDS = {
+  python: [
+    ['from', 'from ${1:module} import ${2:name}', 'from … import …', 'snip'],
+    ['import', 'import ${1:module}', 'import module', 'snip'],
+    ['def', 'def ${1:name}(${2}):\n\t$0', 'def function', 'snip'],
+    ['class', 'class ${1:Name}:\n\tdef __init__(self${2}):\n\t\t$0', 'class', 'snip'],
+    ['return', 'return ${1:value}', 'return value', 'kw'],
+    ['if', 'if ${1:cond}:\n\t$0', 'if', 'kw'],
+    ['elif', 'elif ${1:cond}:\n\t$0', 'elif', 'kw'],
+    ['else', 'else:\n\t$0', 'else', 'kw'],
+    ['for', 'for ${1:x} in ${2:items}:\n\t$0', 'for … in', 'kw'],
+    ['while', 'while ${1:cond}:\n\t$0', 'while', 'kw'],
+    ['try', 'try:\n\t$0\nexcept ${1:Exception} as ${2:e}:\n\tpass', 'try … except', 'kw'],
+    ['with', 'with ${1:open(f)} as ${2:x}:\n\t$0', 'with … as', 'kw'],
+    ['lambda', 'lambda ${1:x}: ${2:x}', 'lambda', 'kw'],
+    ['True', 'True', 'True', 'kw'],
+    ['False', 'False', 'False', 'kw'],
+    ['None', 'None', 'None', 'kw'],
+    ['pass', 'pass', 'pass', 'kw'],
+    ['break', 'break', 'break', 'kw'],
+    ['continue', 'continue', 'kw'],
+    ['yield', 'yield ${1:value}', 'yield', 'kw'],
+    ['raise', 'raise ${1:Exception}', 'raise', 'kw'],
+    ['async', 'async ${1:def}', 'async', 'kw'],
+    ['await', 'await ${1:coro}', 'await', 'kw'],
+  ],
+  javascript: [
+    ['import', "import ${1:{ x }} from '${2:module}';", 'import … from …', 'snip'],
+    ['from', "from '${1:module}'", 'from …', 'kw'],
+    ['export', 'export ${1:const x = 0;}', 'export', 'kw'],
+    ['const', 'const ${1:name} = ${2:value};', 'const', 'kw'],
+    ['let', 'let ${1:name} = ${2:value};', 'let', 'kw'],
+    ['function', 'function ${1:name}(${2}) {\n\t$0\n}', 'function', 'kw'],
+    ['return', 'return ${1:value};', 'return value', 'kw'],
+    ['if', 'if (${1:cond}) {\n\t$0\n}', 'if', 'kw'],
+    ['else', 'else {\n\t$0\n}', 'else', 'kw'],
+    ['for', 'for (let ${1:i} = 0; ${1:i} < ${2:len}; ${1:i}++) {\n\t$0\n}', 'for loop', 'kw'],
+    ['while', 'while (${1:cond}) {\n\t$0\n}', 'while', 'kw'],
+    ['class', 'class ${1:Name} {\n\t$0\n}', 'class', 'kw'],
+    ['new', 'new ${1:Class}(${2})', 'new', 'kw'],
+    ['typeof', 'typeof ${1:x}', 'typeof', 'kw'],
+    ['async', 'async ${1:function}', 'async', 'kw'],
+    ['await', 'await ${1:promise}', 'await', 'kw'],
+    ['try', 'try {\n\t$0\n} catch (${1:err}) {\n\tconsole.error(${1:err});\n}', 'try … catch', 'kw'],
+    ['throw', 'throw new ${1:Error}(${2:msg});', 'throw', 'kw'],
+    ['true', 'true', 'true', 'kw'],
+    ['false', 'false', 'false', 'kw'],
+    ['null', 'null', 'null', 'kw'],
+    ['undefined', 'undefined', 'undefined', 'kw'],
+    ['this', 'this', 'this', 'kw'],
+  ],
+  typescript: [],
+  rust: [
+    ['fn', 'fn ${1:name}(${2}) -> ${3:()} {\n\t$0\n}', 'fn', 'kw'],
+    ['let', 'let ${1:x} = ${2:0};', 'let', 'kw'],
+    ['mut', 'mut ${1:x}', 'mut', 'kw'],
+    ['struct', 'struct ${1:Name} {\n\t${2:field}: ${3:Type},\n}', 'struct', 'kw'],
+    ['enum', 'enum ${1:Name} {\n\t${2:Variant},\n}', 'enum', 'kw'],
+    ['impl', 'impl ${1:Name} {\n\t$0\n}', 'impl', 'kw'],
+    ['use', 'use ${1:std::collections::HashMap};', 'use …', 'kw'],
+    ['match', 'match ${1:x} {\n\t${2:pat} => ${3:val},\n\t_ => ${4:other},\n}', 'match', 'kw'],
+    ['if', 'if ${1:cond} {\n\t$0\n}', 'if', 'kw'],
+    ['else', 'else {\n\t$0\n}', 'else', 'kw'],
+    ['for', 'for ${1:x} in ${2:iter} {\n\t$0\n}', 'for … in', 'kw'],
+    ['while', 'while ${1:cond} {\n\t$0\n}', 'while', 'kw'],
+    ['loop', 'loop {\n\t$0\n}', 'loop', 'kw'],
+    ['return', 'return ${1:value};', 'return', 'kw'],
+    ['pub', 'pub ${1:fn}', 'pub', 'kw'],
+    ['true', 'true', 'true', 'kw'],
+    ['false', 'false', 'false', 'kw'],
+    ['self', 'self', 'self', 'kw'],
+  ],
+  java: [
+    ['import', 'import ${1:java.util.*};', 'import …', 'kw'],
+    ['public', 'public ${1:class}', 'public', 'kw'],
+    ['class', 'public class ${1:Name} {\n\t$0\n}', 'class', 'kw'],
+    ['void', 'void ${1:name}() {\n\t$0\n}', 'void', 'kw'],
+    ['return', 'return ${1:value};', 'return', 'kw'],
+    ['if', 'if (${1:cond}) {\n\t$0\n}', 'if', 'kw'],
+    ['else', 'else {\n\t$0\n}', 'else', 'kw'],
+    ['for', 'for (int ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n\t$0\n}', 'for loop', 'kw'],
+    ['while', 'while (${1:cond}) {\n\t$0\n}', 'while', 'kw'],
+    ['new', 'new ${1:Class}(${2})', 'new', 'kw'],
+    ['this', 'this', 'this', 'kw'],
+    ['true', 'true', 'true', 'kw'],
+    ['false', 'false', 'false', 'kw'],
+    ['null', 'null', 'null', 'kw'],
+  ],
+  go: [
+    ['func', 'func ${1:name}(${2}) ${3} {\n\t$0\n}', 'func', 'kw'],
+    ['import', 'import "${1:fmt}"', 'import …', 'kw'],
+    ['package', 'package ${1:main}', 'package', 'kw'],
+    ['return', 'return ${1:value}', 'return', 'kw'],
+    ['if', 'if ${1:cond} {\n\t$0\n}', 'if', 'kw'],
+    ['else', 'else {\n\t$0\n}', 'else', 'kw'],
+    ['for', 'for ${1:i} := 0; ${1:i} < ${2:n}; ${1:i}++ {\n\t$0\n}', 'for', 'kw'],
+    ['var', 'var ${1:x} ${2:int}', 'var', 'kw'],
+    ['const', 'const ${1:x} = ${2:0}', 'const', 'kw'],
+    ['type', 'type ${1:Name} struct {\n\t$0\n}', 'type', 'kw'],
+    ['true', 'true', 'true', 'kw'],
+    ['false', 'false', 'false', 'kw'],
+    ['nil', 'nil', 'nil', 'kw'],
+  ],
+  c: [
+    ['#include', '#include <${1:stdio.h}>', '#include <...>', 'kw'],
+    ['int', 'int ${1:main}(void) {\n\t$0\n\treturn 0;\n}', 'int main()', 'kw'],
+    ['return', 'return ${1:0};', 'return', 'kw'],
+    ['if', 'if (${1:cond}) {\n\t$0\n}', 'if', 'kw'],
+    ['else', 'else {\n\t$0\n}', 'else', 'kw'],
+    ['for', 'for (int ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n\t$0\n}', 'for loop', 'kw'],
+    ['while', 'while (${1:cond}) {\n\t$0\n}', 'while', 'kw'],
+    ['struct', 'struct ${1:Name} {\n\t$0\n};', 'struct', 'kw'],
+  ],
+  cpp: [
+    ['#include', '#include <${1:iostream}>', '#include <...>', 'kw'],
+    ['return', 'return ${1:0};', 'return', 'kw'],
+    ['if', 'if (${1:cond}) {\n\t$0\n}', 'if', 'kw'],
+    ['else', 'else {\n\t$0\n}', 'else', 'kw'],
+    ['for', 'for (int ${1:i} = 0; ${1:i} < ${2:n}; ${1:i}++) {\n\t$0\n}', 'for loop', 'kw'],
+    ['while', 'while (${1:cond}) {\n\t$0\n}', 'while', 'kw'],
+    ['class', 'class ${1:Name} {\n\t$0\n};', 'class', 'kw'],
+    ['namespace', 'namespace ${1:ns} {\n\t$0\n}', 'namespace', 'kw'],
+  ],
+  shell: [
+    ['echo', 'echo "${1:text}"', 'echo', 'kw'],
+    ['if', 'if [ ${1:cond} ]; then\n\t$0\nfi', 'if … fi', 'kw'],
+    ['for', 'for ${1:x} in ${2:list}; do\n\t$0\ndone', 'for … done', 'kw'],
+    ['while', 'while [ ${1:cond} ]; do\n\t$0\ndone', 'while … done', 'kw'],
+    ['function', 'function ${1:name}() {\n\t$0\n}', 'function', 'kw'],
+  ],
+  powershell: [
+    ['if', 'if (${1:cond}) {\n\t$0\n}', 'if', 'kw'],
+    ['foreach', 'foreach (${1:$x} in ${2:$items}) {\n\t$0\n}', 'foreach', 'kw'],
+    ['function', 'function ${1:Name} {\n\t$0\n}', 'function', 'kw'],
+    ['param', 'param(${1:$x})', 'param(...)', 'kw'],
+    ['return', 'return ${1:value}', 'return', 'kw'],
+    ['Write-Host', 'Write-Host "${1:text}"', 'Write-Host', 'kw'],
+  ],
+};
+INTELLI_KEYWORDS.typescript = INTELLI_KEYWORDS.javascript;
+// Opsi IntelliSense editor — SATU sumber kebenaran (dipakai saat Monaco
+// dibuat + saat toggle diubah). tabCompletion 'on' = Tab menerima saran
+// terbaik walau widget belum terbuka; quickSuggestionsDelay 10ms =
+// saran muncul <~300ms setelah ketik.
+function intelliEditorOptions() {
+  const on = !!settings.intellisense;
+  return {
+    quickSuggestions: on,
+    quickSuggestionsDelay: 10,
+    wordBasedSuggestions: on ? 'allDocuments' : 'off',
+    suggestOnTriggerCharacters: on,
+    tabCompletion: on ? 'on' : 'off',
+  };
+}
 // Signature help: tampilkan parameter saat manggil fungsi (tanda kurung).
 const SIGNATURES = {
   javascript: {
@@ -459,16 +643,29 @@ function makeCompletionProvider() {
     provideCompletionItems(model, position) {
       const word = model.getWordUntilPosition(position);
       const lang = model.getLanguageId();
+      const prefix = (word.word || '').toLowerCase();
       const range = { startLineNumber: position.lineNumber, endLineNumber: position.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn };
       const suggestions = [];
-      const list = API_SNIPPETS[lang] || [];
-      list.forEach(([label, insert, detail, kind]) => {
+      const seen = new Set();
+      const push = (label, insert, detail, kind) => {
+        // v2.8: filter berdasarkan prefix yang diketik — mengetik `from`
+        // tidak lagi mengembalikan 20+ snippet tak relevan; widget hanya
+        // berisi yang cocok, jadi muncul cepat dan langsung bisa di-Tab.
+        if (prefix && !label.toLowerCase().startsWith(prefix)) return;
+        if (seen.has(label)) return;
+        seen.add(label);
+        const k = monaco.languages.CompletionItemKind;
         suggestions.push({
-          label, kind: kind === 'fn' ? monaco.languages.CompletionItemKind.Function : monaco.languages.CompletionItemKind.Snippet,
+          label,
+          kind: kind === 'fn' ? k.Function : kind === 'kw' ? (k.Keyword || k.Snippet) : k.Snippet,
           insertText: insert, insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
           detail, range, filterText: label,
         });
-      });
+      };
+      (API_SNIPPETS[lang] || []).forEach(([label, insert, detail, kind]) => push(label, insert, detail, kind));
+      // v2.8: kata kunci bahasa — inilah yang membuat `from`, `import`,
+      // `def`, `const` memunculkan saran walau file masih kosong.
+      (INTELLI_KEYWORDS[lang] || []).forEach(([label, insert, detail, kind]) => push(label, insert, detail, kind));
       // Kata dari file yang terbuka: ditangani opsi bawaan Monaco
       // wordBasedSuggestions: 'allDocuments' (tanpa provider tambahan).
       return { suggestions };
@@ -505,7 +702,7 @@ function disposeIntelliSense() {
 function applyIntelliSenseSetting() {
   disposeIntelliSense();
   const on = !!settings.intellisense;
-  const opts = { quickSuggestions: on, wordBasedSuggestions: on ? 'allDocuments' : 'off', suggestOnTriggerCharacters: on };
+  const opts = intelliEditorOptions();
   if (editor) editor.updateOptions(opts);
   if (editorRight) editorRight.updateOptions(opts);
   if (on && typeof monaco !== 'undefined' && monacoReady) {
@@ -553,9 +750,7 @@ function ensureRightEditor() {
     automaticLayout: true, minimap: { enabled: settings.minimap },
     fontSize: settings.fontSize, wordWrap: settings.wordWrap ? 'on' : 'off',
     tabSize: 2, scrollBeyondLastLine: false, renderLineHighlight: 'all',
-    quickSuggestions: settings.intellisense,
-    wordBasedSuggestions: settings.intellisense ? 'allDocuments' : 'off',
-    suggestOnTriggerCharacters: settings.intellisense,
+    ...intelliEditorOptions(),
   });
   bindEditorChanges(editorRight, 'right');
   editorRight.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveActiveTab());
@@ -1011,6 +1206,12 @@ function renderTabs() {
       if (e.target.classList.contains('close')) { closeTab(t.id); return; }
       activeTabId = t.id; showTab(t); renderTabs();
     };
+    // v2.8 (#4): tab bisa di-drag ke folder di Explorer kiri (pindah file).
+    el.draggable = true;
+    el.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('text/luminacode-tab', t.id);
+      try { e.dataTransfer.setData('text/plain', t.path || t.name); e.dataTransfer.effectAllowed = 'move'; } catch (err) {}
+    });
     bar.appendChild(el);
   });
   renderSplitTabs();
@@ -1342,6 +1543,14 @@ async function reloadAllTabsFromDisk() {
 }
 
 // ---------- Explorer ----------
+// v2.8: item Explorer yang terakhir diklik/diklik-kanan (untuk F2 Rename,
+// New File/Folder di folder itu, context menu, dan drop target).
+let selectedTreeEntry = null; // {path, name, isDir, el}
+let explorerClipboard = null; // {mode: 'cut'|'copy', path} — Cut/Copy/Paste Explorer
+function markTreeSelected(el) {
+  document.querySelectorAll('.tree-item.sel').forEach((x) => x.classList.remove('sel'));
+  if (el) el.classList.add('sel');
+}
 async function loadTree(container, path, depth) {
   let entries;
   try { entries = await invoke('list_dir', { path }); }
@@ -1352,11 +1561,27 @@ async function loadTree(container, path, depth) {
     el.className = 'tree-item ' + (en.is_dir ? 'dir' : 'file');
     el.innerHTML = (en.is_dir ? '<span class="chev">▸</span>' : '<span class="chev"></span>') + fileIconSvg(en.name, en.is_dir) + '<span>' + escapeHtml(en.name) + '</span>';
     el.title = en.path;
-    if (!en.is_dir) {
-      el.draggable = true;
-      el.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/luminacode-path', en.path); });
+    el.dataset.path = en.path;
+    // v2.8: drag dari tree (file ATAU folder) + drop ke folder (pindah).
+    el.draggable = true;
+    el.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('text/luminacode-path', en.path);
+      try { e.dataTransfer.effectAllowed = 'move'; } catch (err) {}
+    });
+    if (en.is_dir) {
+      el.addEventListener('dragover', (e) => { e.preventDefault(); el.classList.add('drop-target'); });
+      el.addEventListener('dragleave', () => el.classList.remove('drop-target'));
+      el.addEventListener('drop', async (e) => { e.preventDefault(); el.classList.remove('drop-target'); await handleTreeDrop(en.path, e); });
     }
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      selectedTreeEntry = { path: en.path, name: en.name, isDir: en.is_dir, el };
+      markTreeSelected(el);
+      explorerContextMenu(en, e.clientX, e.clientY);
+    });
     el.onclick = async () => {
+      selectedTreeEntry = { path: en.path, name: en.name, isDir: en.is_dir, el };
+      markTreeSelected(el);
       if (en.is_dir) {
         const kids = el.nextSibling;
         if (kids && kids.classList && kids.classList.contains('tree-children')) { kids.remove(); el.querySelector('.chev').textContent = '▸'; return; }
@@ -1368,6 +1593,13 @@ async function loadTree(container, path, depth) {
     container.appendChild(el);
   });
 }
+// v2.8: drop file/tab ke banner folder = pindah ke root project.
+$('folder-banner').addEventListener('dragover', (e) => { e.preventDefault(); $('folder-banner').classList.add('drop-target'); });
+$('folder-banner').addEventListener('dragleave', () => $('folder-banner').classList.remove('drop-target'));
+$('folder-banner').addEventListener('drop', async (e) => {
+  e.preventDefault(); $('folder-banner').classList.remove('drop-target');
+  if (rootFolder) await handleTreeDrop(rootFolder, e);
+});
 async function setRootFolder(path) {
   rootFolder = path; localStorage.setItem('luminacode.rootFolder', path);
   addRecentFolder(path);
@@ -1379,6 +1611,258 @@ async function setRootFolder(path) {
   const tree = $('tree'); tree.innerHTML = '';
   await loadTree(tree, path, 0);
   updateDiscordPresence();
+}
+// ---------- Helper Explorer v2.8 ----------
+function joinPath(parent, name) {
+  const sep = parent.includes('\\') ? '\\' : '/';
+  return parent.replace(/[\\/]+$/, '') + sep + name;
+}
+async function refreshTree() {
+  if (!rootFolder) return;
+  const tree = $('tree'); tree.innerHTML = '';
+  await loadTree(tree, rootFolder, 0);
+}
+// Pindah file/folder (dipakai drag tab, drag tree, Cut+Paste, Rename).
+// Tab yang terbuka ikut pindah path-nya (termasuk file di dalam folder
+// yang di-rename) supaya tidak ada tab menunjuk ke path lama.
+async function movePathTo(fromPath, destPath) {
+  if (fromPath === destPath) return false;
+  try { await invoke('move_path', { from: fromPath, to: destPath }); }
+  catch (e) { alert('Gagal memindah:\n' + e); return false; }
+  const fromNorm = fromPath.replace(/\\/g, '/');
+  const destNorm = destPath.replace(/\\/g, '/');
+  tabs.forEach((t) => {
+    if (!t.path) return;
+    const p = t.path.replace(/\\/g, '/');
+    if (p === fromNorm || p.startsWith(fromNorm + '/')) {
+      t.path = destNorm + p.slice(fromNorm.length);
+      t.name = fileName(t.path); t.language = langFor(t.path);
+    }
+  });
+  renderTabs(); renderStatus();
+  const at = activeTab(); if (at) renderCrumbs(at);
+  await refreshTree();
+  logOutput('Dipindah: ' + fromPath + ' -> ' + destPath);
+  return true;
+}
+// v2.8 (#4): drag tab editor -> folder di Explorer = pindah file.
+async function moveTabToFolder(tabId, targetDir) {
+  const t = tabs.find((x) => x.id === tabId);
+  if (!t) return false;
+  if (!t.path) { flashSaveMsg('Simpan dulu file ini (Save As) sebelum dipindah.'); return false; }
+  return movePathTo(t.path, joinPath(targetDir, t.name));
+}
+async function handleTreeDrop(targetDir, e) {
+  const dt = e.dataTransfer; if (!dt) return;
+  const tabId = dt.getData('text/luminacode-tab');
+  if (tabId) { await moveTabToFolder(tabId, targetDir); return; }
+  const lcPath = dt.getData('text/luminacode-path');
+  if (lcPath) {
+    const name = fileName(lcPath);
+    const dest = joinPath(targetDir, name);
+    if (dest === lcPath) return;
+    let isDir = false;
+    try { const k = await invoke('stat_path', { path: lcPath }); isDir = !!(k && k.is_dir); } catch (err) {}
+    if (isDir && dest.replace(/\\/g, '/').startsWith(lcPath.replace(/\\/g, '/') + '/')) {
+      flashSaveMsg('Tidak bisa memindah folder ke dalam dirinya sendiri.'); return;
+    }
+    await movePathTo(lcPath, dest);
+  }
+}
+let lastCopiedText = '';
+async function copyText(text) {
+  lastCopiedText = text;
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {
+    try { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); } catch (e2) {}
+  }
+  flashSaveMsg('Disalin: ' + (text.length > 60 ? text.slice(0, 57) + '…' : text));
+}
+async function pasteExplorerClipboard(targetDir) {
+  if (!explorerClipboard) return;
+  const src = explorerClipboard.path;
+  const dest = joinPath(targetDir, fileName(src));
+  if (dest === src) { flashSaveMsg('Sudah ada di folder ini.'); return; }
+  try {
+    if (explorerClipboard.mode === 'cut') {
+      await movePathTo(src, dest);
+      explorerClipboard = null;
+    } else {
+      await invoke('copy_path', { from: src, to: dest });
+      await refreshTree();
+      logOutput('Disalin: ' + src + ' -> ' + dest);
+    }
+  } catch (e) { alert('Gagal paste:\n' + e); }
+}
+async function deleteExplorerPath(en) {
+  const label = en.is_dir ? 'folder "' + en.name + '" beserta isinya' : 'file "' + en.name + '"';
+  if (!confirm('Hapus ' + label + '?\n' + en.path + '\nTidak bisa dibatalkan.')) return;
+  try { await invoke('delete_path', { path: en.path }); }
+  catch (e) { alert('Gagal hapus:\n' + e); return; }
+  const norm = en.path.replace(/\\/g, '/');
+  const doomed = tabs.filter((t) => t.path && (t.path.replace(/\\/g, '/') === norm || t.path.replace(/\\/g, '/').startsWith(norm + '/')));
+  if (doomed.length) {
+    tabs = tabs.filter((t) => !doomed.includes(t));
+    if (doomed.some((t) => t.id === activeTabId)) {
+      activeTabId = tabs.length ? tabs[tabs.length - 1].id : null;
+      const next = activeTab();
+      if (next) showTab(next); else { clearEditorArea(); showWelcome(); }
+    }
+    renderTabs(); renderStatus();
+  }
+  await refreshTree();
+  logOutput('Dihapus: ' + en.path);
+}
+// v2.8 (#7): Open to the Side — buka file di editor kanan (split).
+async function openFileToSide(path) {
+  let t = tabs.find((x) => x.path === path);
+  if (!t) { await openFile(path); t = tabs.find((x) => x.path === path); }
+  if (!t) return;
+  if (!splitOpen) {
+    splitOpen = true;
+    $('main').classList.add('split-open');
+    $('split-pane').classList.remove('hidden');
+    ensureRightEditor();
+  }
+  rightTabId = t.id;
+  showTabInPane(t, 'right');
+  renderSplitTabs();
+  if (activeTabId === t.id) {
+    const other = tabs.find((x) => x.id !== t.id);
+    if (other) { activeTabId = other.id; showTab(other); }
+    else { clearEditorArea(); showWelcome(); }
+    renderTabs();
+  }
+}
+function openTerminalAt(dir) {
+  const panel = $('bottom-panel');
+  if (panel.classList.contains('hidden')) { panel.classList.remove('hidden'); showBottomTab('terminal'); }
+  else if (!document.querySelector('.ptab[data-ptab="terminal"]').classList.contains('active')) showBottomTab('terminal');
+  updateTermStatus('Membuka terminal (' + shellLabel(termShell) + ')...');
+  ensureTerminal().then((t) => {
+    if (!t) return;
+    termWrite('cd "' + dir.replace(/"/g, '') + '"\r');
+    if (t.xterm) t.xterm.focus();
+  });
+}
+// v2.8 (#7): context menu Explorer ala VS Code.
+function explorerContextMenu(en, x, y) {
+  const isDir = !!en.is_dir;
+  const dirOf = isDir ? en.path : en.path.slice(0, en.path.length - en.name.length).replace(/[\\/]+$/, '');
+  const rel = rootFolder ? en.path.replace(rootFolder, '').replace(/^[/\\]/, '') : en.path;
+  const items = [];
+  if (!isDir) {
+    items.push(['Open', null, () => openFile(en.path)]);
+    items.push(['Open to the Side', null, () => openFileToSide(en.path)]);
+    items.push(['—']);
+  }
+  items.push(['Reveal in File Explorer', null, async () => { try { await invoke('reveal_in_explorer', { path: en.path }); } catch (e) { alert('Gagal membuka File Explorer:\n' + e); } }]);
+  items.push(['Open in Integrated Terminal', null, () => openTerminalAt(dirOf)]);
+  items.push(['—']);
+  items.push(['Cut', 'Ctrl+X', () => { explorerClipboard = { mode: 'cut', path: en.path }; flashSaveMsg('Cut: ' + en.name); }]);
+  items.push(['Copy', 'Ctrl+C', () => { explorerClipboard = { mode: 'copy', path: en.path }; flashSaveMsg('Copy: ' + en.name); }]);
+  items.push(['Paste', 'Ctrl+V', () => pasteExplorerClipboard(dirOf), { disabled: !explorerClipboard }]);
+  items.push(['Copy Path', null, () => copyText(en.path)]);
+  items.push(['Copy Relative Path', null, () => copyText(rel)]);
+  items.push(['—']);
+  items.push(['Rename', 'F2', () => startTreeRename(selectedTreeEntry)]);
+  items.push(['Delete', null, () => deleteExplorerPath(en)]);
+  items.push(['—']);
+  items.push(['Add to AI Chat', 'Ctrl+I', () => { if (isDir) attachFolderByPath(en.path); else attachFileByPath(en.path); }]);
+  showPopup(items, x, y);
+}
+// ---------- Input inline di tree v2.8 (#5 F2 rename, #6 new file/folder) ----------
+// Ala VS Code: baris input muncul DI DALAM tree (bukan popup prompt).
+// Enter = buat/terapkan, Esc = batal, klik di luar = batal.
+let treeInlineInput = null; // {row, input}
+function closeTreeInlineInput() {
+  if (!treeInlineInput) return;
+  try { treeInlineInput.row.remove(); } catch (e) {}
+  treeInlineInput = null;
+}
+function showInlineTreeInput(container, initialValue, onCommit) {
+  closeTreeInlineInput();
+  const row = document.createElement('div');
+  row.className = 'tree-item tree-inline-input';
+  row.innerHTML = fileIconSvg(initialValue || 'baru.txt') + '<input type="text" spellcheck="false">';
+  const input = row.querySelector('input');
+  input.value = initialValue || '';
+  container.appendChild(row);
+  const dot = input.value.lastIndexOf('.');
+  try { input.setSelectionRange(0, dot > 0 ? dot : input.value.length); } catch (e) {}
+  let done = false;
+  const finish = (commit) => {
+    if (done) return; done = true;
+    const v = input.value;
+    closeTreeInlineInput();
+    if (commit) onCommit(v);
+  };
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => setTimeout(() => finish(false), 0));
+  input.addEventListener('click', (e) => e.stopPropagation());
+  treeInlineInput = { row, input };
+  input.focus();
+  return input;
+}
+// Cari wrapper anak folder di tree; buka (expand) dulu kalau masih tertutup.
+async function ensureTreeChildren(dirPath) {
+  if (!rootFolder) return null;
+  if (dirPath.replace(/[\\/]+$/, '') === rootFolder.replace(/[\\/]+$/, '')) return $('tree');
+  const items = [...document.querySelectorAll('#tree .tree-item.dir')];
+  const el = items.find((x) => (x.dataset.path || x.title || '') === dirPath);
+  if (!el) return null;
+  let kids = el.nextSibling;
+  if (!kids || !kids.classList || !kids.classList.contains('tree-children')) {
+    el.querySelector('.chev').textContent = '▾';
+    const wrap = document.createElement('div'); wrap.className = 'tree-children';
+    el.after(wrap);
+    await loadTree(wrap, dirPath, 0);
+    kids = wrap;
+  }
+  return kids;
+}
+async function createDirAt(parent, name) {
+  const path = joinPath(parent, name);
+  try { await invoke('create_dir', { path }); await refreshTree(); }
+  catch (e) { alert('Gagal buat folder:\n' + e); }
+}
+// v2.8 (#5): rename inline ala VS Code — input di dalam baris tree.
+function startTreeRename(entry) {
+  if (!entry) return;
+  const el = entry.el;
+  if (!el || !el.isConnected) return;
+  if (el.querySelector('.tree-rename-input')) return;
+  const spans = el.querySelectorAll('span');
+  const nameSpan = spans[spans.length - 1];
+  if (!nameSpan) return;
+  const input = document.createElement('input');
+  input.type = 'text'; input.className = 'tree-rename-input'; input.value = entry.name; input.spellcheck = false;
+  nameSpan.style.display = 'none';
+  el.appendChild(input);
+  const dot = entry.name.lastIndexOf('.');
+  try { input.setSelectionRange(0, (entry.isDir || dot <= 0) ? entry.name.length : dot); } catch (e) {}
+  let done = false;
+  const finish = async (commit) => {
+    if (done) return; done = true;
+    const v = input.value.trim();
+    input.remove(); nameSpan.style.display = '';
+    if (!commit || !v || v === entry.name) return;
+    if (/[\\/]/.test(v)) { alert('Nama tidak boleh mengandung / atau \\.'); return; }
+    const parent = entry.path.slice(0, entry.path.length - entry.name.length).replace(/[\\/]+$/, '');
+    await movePathTo(entry.path, joinPath(parent, v));
+  };
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => setTimeout(() => finish(false), 0));
+  input.addEventListener('click', (e) => e.stopPropagation());
+  input.focus();
 }
 async function openFolderFlow() {
   // Buka folder HARUS pakai dialog native (pick_folder) — jangan pernah
@@ -1488,6 +1972,7 @@ const SHORTCUTS = [
     ['Buka File', 'Ctrl+O'],
     ['Buka Folder', 'Ctrl+K Ctrl+O'],
     ['Tutup Tab', 'Ctrl+W'],
+    ['Rename (Explorer)', 'F2'],
     ['Tutup Semua Tab', 'File > Close All Tabs'],
     ['Split Editor', 'Ctrl+\\'],
   ]],
@@ -1650,20 +2135,35 @@ async function createNewFile() {
   createUntitledTab();
   if (editor) editor.focus();
 }
-// Buat file BARU di disk (prompt nama) — dipakai tombol New File di Explorer.
+// v2.8 (#6): buat file/folder TANPA popup prompt() — input inline di
+// dalam tree (ala VS Code). Folder tujuan = folder yang dipilih di tree,
+// kalau tidak ada = root project. Nama diakhiri `/` = folder.
 async function createNewFileOnDisk() {
   if (!rootFolder) { alert('Buka folder dulu.'); return; }
-  const name = prompt('Nama file baru:', 'baru.txt'); if (!name) return;
-  const path = rootFolder.replace(/[\\/]$/, '') + '\\' + name;
-  try { await invoke('write_text_file', { path, content: '' }); openFile(path); setRootFolder(rootFolder); }
-  catch (e) { alert('Gagal buat file:\n' + e); }
+  const parent = (selectedTreeEntry && selectedTreeEntry.isDir) ? selectedTreeEntry.path : rootFolder;
+  const container = await ensureTreeChildren(parent);
+  if (!container) { flashSaveMsg('Tidak bisa membuka folder tujuan.'); return; }
+  showInlineTreeInput(container, 'baru.txt', async (name) => {
+    const v = (name || '').trim();
+    if (!v) return;
+    if (v.endsWith('/')) { await createDirAt(parent, v.replace(/\/+$/, '')); return; }
+    if (/[\\/]/.test(v)) { alert('Nama file tidak boleh mengandung / atau \\.'); return; }
+    const path = joinPath(parent, v);
+    try { await invoke('write_text_file', { path, content: '' }); openFile(path); await refreshTree(); }
+    catch (e) { alert('Gagal buat file:\n' + e); }
+  });
 }
 async function createNewFolder() {
   if (!rootFolder) { alert('Buka folder dulu.'); return; }
-  const name = prompt('Nama folder baru:', 'folder-baru'); if (!name) return;
-  const path = rootFolder.replace(/[\\/]$/, '') + '\\' + name;
-  try { await invoke('create_dir', { path }); setRootFolder(rootFolder); }
-  catch (e) { alert('Gagal buat folder:\n' + e); }
+  const parent = (selectedTreeEntry && selectedTreeEntry.isDir) ? selectedTreeEntry.path : rootFolder;
+  const container = await ensureTreeChildren(parent);
+  if (!container) { flashSaveMsg('Tidak bisa membuka folder tujuan.'); return; }
+  showInlineTreeInput(container, 'folder-baru', async (name) => {
+    const v = (name || '').trim().replace(/\/+$/, '');
+    if (!v) return;
+    if (/[\\/]/.test(v)) { alert('Nama folder tidak boleh mengandung / atau \\.'); return; }
+    await createDirAt(parent, v);
+  });
 }
 async function openFileFlow() {
   try { const picked = await invoke('pick_file'); if (picked) openFile(picked); }
@@ -1796,7 +2296,7 @@ const MENUS = {
     ['Show All Commands', null, () => openPalette()],
     ['Keyboard Shortcuts', 'Ctrl+K Ctrl+S', openShortcutsModal],
     ['Welcome Page', null, openWelcomePage],
-    ['About LuminaCode', null, () => alert('LuminaCode 2.6.12.2026\nEditor super ringan gaya VS Code (Tauri + Rust).\nReferensi tampilan: vscode.dev (Dark Modern).\nAI: 9router, 6 model CodePad.\nIntelliSense: provider Monaco (tanpa language server).\nmarked.js + xterm.js di-bundle lokal.\nRAM idle target 100–180 MB — tanpa Electron, tanpa language server.')],
+    ['About LuminaCode', null, () => alert('LuminaCode 2.8.12.2026\nEditor super ringan gaya VS Code (Tauri + Rust).\nReferensi tampilan: vscode.dev (Dark Modern).\nAI: 9router, 6 model CodePad + Agent Mode + Auto-apply + MCP stdio.\nIntelliSense: provider Monaco (tanpa language server).\nmarked.js + xterm.js di-bundle lokal.\nRAM idle target 100–180 MB — tanpa Electron, tanpa language server.')],
   ],
 };
 let openMenuName = null;
@@ -1985,19 +2485,32 @@ function renderQuickOpenList(q) {
   list._sel = 0; // v2.6.1 (BUG 5): indeks terpilih — ArrowUp/Down + Enter memakainya.
 }
 function closeQuickFile() { $('quickopen-modal').classList.add('hidden'); if (editor) editor.focus(); }
+// v2.8 (BUG #2): modal Recent Projects ditulis ulang. Sebelumnya tiap
+// baris memakai folderIconSvg() tanpa ukuran + path penuh sebagai satu
+// teks (ikon raksasa menutupi layar, path nyaris tak kelihatan). Kini:
+// .palette-box sudah max 600px (CSS), baris berisi ikon 16px + NAMA
+// folder (tebal) + path lengkap (dim, ellipsis), klik/Enter membuka,
+// ArrowUp/Down menggeser pilihan, Esc menutup. Keyboard ditangani di
+// document keydown (lihat bawah) karena modal tidak punya input fokus.
 function openRecentProjects() {
   const list = $('recent-list'); list.innerHTML = '';
   const recents = getRecentFolders();
   if (!recents.length) list.innerHTML = '<div class="hint" style="padding:8px">Belum ada project yang pernah dibuka.</div>';
-  recents.forEach((p) => {
+  const items = recents.slice(0, 10);
+  items.forEach((p, i) => {
     const el = document.createElement('div');
-    el.className = 'cmd';
-    el.innerHTML = folderIconSvg() + '<span>' + escapeHtml(p) + '</span>';
-    el.onclick = () => { $('recent-modal').classList.add('hidden'); setRootFolder(p); };
+    el.className = 'cmd' + (i === 0 ? ' sel' : '');
+    const name = p.split(/[\\/]/).filter(Boolean).pop() || p;
+    el.innerHTML = folderIconSvg() + '<span class="recent-name">' + escapeHtml(name) + '</span><span class="recent-path">' + escapeHtml(p) + '</span>';
+    el.title = p;
+    el.onclick = () => { closeRecentProjects(); setRootFolder(p); };
     list.appendChild(el);
   });
+  list._items = items;
+  list._sel = 0;
   $('recent-modal').classList.remove('hidden');
 }
+function closeRecentProjects() { $('recent-modal').classList.add('hidden'); if (editor) editor.focus(); }
 
 // ---------- Tema kustom dari Open VSX (v2.6) ----------
 // Konversi warna tema VS Code -> variabel CSS LuminaCode + aturan Monaco.
@@ -2137,6 +2650,9 @@ function syncSettingsForm() {
   $('set-autoallow-readonly').checked = settings.autoAllowReadOnly !== false;
   $('set-discord-rpc').checked = !!settings.discordRpc;
   $('set-discord-clientid').value = settings.discordClientId || '';
+  const saa = $('set-autoapply'); if (saa) saa.checked = settings.autoApplyAi !== false;
+  const aaa = $('ai-autoapply'); if (aaa) aaa.checked = settings.autoApplyAi !== false;
+  renderMcpList();
   // Zoom bisa menghasilkan ukuran di luar opsi 12/14/16/18 — tambahkan
   // opsi dinamis supaya select selalu menampilkan ukuran aktif.
   const fsSel = $('set-fontsize');
@@ -2168,6 +2684,7 @@ function readSettingsForm() {
   settings.autoAllowReadOnly = $('set-autoallow-readonly').checked;
   settings.discordRpc = $('set-discord-rpc').checked;
   settings.discordClientId = $('set-discord-clientid').value.trim();
+  const saa = $('set-autoapply'); if (saa) settings.autoApplyAi = saa.checked;
   settings.fontSize = parseInt($('set-fontsize').value, 10) || 14;
   settings.theme = $('set-theme').value;
   saveSettings(); applyTheme(settings.theme); applyIntelliSenseSetting();
@@ -2478,6 +2995,16 @@ function buildAgentSystemPrompt(treeText, agentOn) {
   } else {
     lines.push('Tidak ada folder project yang dibuka. Kalau user bertanya tentang isi folder, minta dia membuka folder dulu (Open Folder, Ctrl+K Ctrl+O).');
   }
+  // v2.8: server MCP yang terhubung — AI bisa memanggil tool-nya.
+  const connectedMcp = (settings.mcpServers || []).filter((sv) => mcpStatus[sv.id] && mcpStatus[sv.id].connected);
+  if (connectedMcp.length) {
+    lines.push('SERVER MCP TERHUBUNG — kamu bisa memanggil tool dari server ini dengan blok persis seperti ini (satu tool per blok, argumen JSON):\n[MCP: nama-server.nama-tool {"argumen": "nilai"}]\nAplikasi menjalankan tool itu (tools/call) dan mengirim hasilnya kembali padamu. Setiap pemanggilan tool dimintakan izin ke user dulu (Izinkan/Tolak).');
+    connectedMcp.forEach((sv) => {
+      const tools = (mcpStatus[sv.id].tools || []).map((t) => sv.id + '.' + t.name + (t.description ? ' — ' + t.description : ''));
+      lines.push('- Server "' + sv.id + '" (' + (sv.name || sv.id) + '): ' + (tools.join('; ') || '(tidak ada tool)'));
+    });
+    lines.push('Jangan tampilkan blok [MCP: ...] di jawaban final yang dilihat user.');
+  }
   if (agentOn && rootFolder) {
     lines.push('MODE AGENT AKTIF: kamu adalah agent coding, bukan sekadar penjawab. Kamu bisa:');
     lines.push('(1) MEMBACA isi file project — tulis blok persis seperti ini di jawabanmu (satu file per blok, path relatif terhadap folder project, tanpa .. dan tanpa path absolut):\n[READ: modules/recon.py]\nAplikasi akan membacakan isi file itu untukmu dan mengirimkannya kembali, lalu kamu melanjutkan menjawab. Kamu boleh meminta sampai 5 file per jawaban dan sampai 5 ronde baca. Kalau file tidak ada atau tidak bisa dibaca, kamu akan diberi tahu — lanjutkan menjawab dari info yang ada.');
@@ -2528,7 +3055,7 @@ function stripRunBlocks(text) {
 }
 // Hapus SEMUA blok protokol agent dari jawaban final yang dilihat user.
 function stripAgentBlocks(text) {
-  return stripRunBlocks(stripReadBlocks(text));
+  return stripRunBlocks(stripReadBlocks(stripMcpBlocks(text)));
 }
 
 // Dialog konfirmasi perintah agent (ala opencode): muncul sebagai pesan
@@ -2605,6 +3132,265 @@ async function runAgentCommand(cmd) {
 // sebagai pengganti runAgentCommand.
 let agentRunner = null;
 
+// ---------- MCP (Model Context Protocol) v2.8 ----------
+// Transport stdio: server MCP dijalankan sebagai child process Rust
+// (command + args + env), bicara JSON-RPC lewat stdin/stdout.
+// Frontend hanya menyimpan daftar server + memanggil command Rust
+// (mcp_connect / mcp_call / mcp_disconnect); protokolnya di Rust.
+// HTTP/SSE BELUM didukung di v2.8 (stdio dulu — lihat CHANGELOG).
+let mcpStatus = {}; // id -> {connected, tools:[{name, description}], error}
+function mcpServerById(id) { return (settings.mcpServers || []).find((sv) => sv.id === id) || null; }
+async function mcpConnectServer(srv) {
+  if (!srv) return null;
+  try {
+    const res = await invoke('mcp_connect', { server: { id: srv.id, name: srv.name || srv.id, command: srv.command, args: srv.args || [], env: srv.env || {} } });
+    mcpStatus[srv.id] = { connected: true, tools: (res && res.tools) || [], error: '' };
+    logOutput('MCP terhubung: ' + srv.id + ' (' + mcpStatus[srv.id].tools.length + ' tool).');
+  } catch (e) {
+    // Server gagal connect = status error di Settings, BUKAN crash.
+    mcpStatus[srv.id] = { connected: false, tools: [], error: String(e) };
+    logOutput('MCP gagal connect: ' + srv.id + ' — ' + e);
+  }
+  renderMcpList();
+  return mcpStatus[srv.id];
+}
+async function mcpDisconnectServer(id) {
+  try { await invoke('mcp_disconnect', { serverId: id }); } catch (e) {}
+  mcpStatus[id] = { connected: false, tools: [], error: '' };
+  renderMcpList();
+}
+async function mcpCallTool(serverId, toolName, argsObj) {
+  return invoke('mcp_call', { serverId, tool: toolName, arguments: argsObj || {} });
+}
+function mcpResultToText(res) {
+  if (res == null) return '(tidak ada hasil)';
+  if (typeof res === 'string') return res;
+  const content = res.content || (res.result && res.result.content);
+  if (Array.isArray(content)) {
+    return content.map((c) => (c && c.text) ? c.text : JSON.stringify(c)).join('\n');
+  }
+  const str = JSON.stringify(res);
+  return str.length > 20000 ? str.slice(0, 20000) + '\n... [dipotong, lebih dari 20 KB]' : str;
+}
+// Parser blok [MCP: server.tool {...}] — JSON boleh bersarang, jadi
+// kurung kurawal dicocokkan manual (bukan regex dangkal).
+const MCP_BLOCK_RE = /\[MCP:\s*([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\s*(\{)?/g;
+function parseMcpBlocks(text) {
+  const out = [];
+  const src = text || '';
+  let m;
+  MCP_BLOCK_RE.lastIndex = 0;
+  while ((m = MCP_BLOCK_RE.exec(src))) {
+    const server = m[1], tool = m[2];
+    let args = {};
+    let end = MCP_BLOCK_RE.lastIndex;
+    if (m[3] === '{') {
+      let depth = 0, i = m.index + m[0].length - 1, inStr = false, esc = false;
+      for (; i < src.length; i++) {
+        const ch = src[i];
+        if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '{') depth++;
+        else if (ch === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+      }
+      const jsonText = src.slice(m.index + m[0].length - 1, end);
+      try { args = JSON.parse(jsonText); } catch (e) { args = {}; }
+      const closeIdx = src.indexOf(']', end);
+      if (closeIdx !== -1 && src.slice(end, closeIdx).trim() === '') end = closeIdx + 1;
+      MCP_BLOCK_RE.lastIndex = end;
+    } else {
+      const closeIdx = src.indexOf(']', MCP_BLOCK_RE.lastIndex);
+      if (closeIdx !== -1) { end = closeIdx + 1; MCP_BLOCK_RE.lastIndex = end; }
+    }
+    out.push({ server, tool, args, raw: src.slice(m.index, end) });
+  }
+  return out;
+}
+function stripMcpBlocks(text) {
+  let out = text || '';
+  parseMcpBlocks(out).forEach((b) => { out = out.split(b.raw).join(''); });
+  return out.trim();
+}
+function renderMcpList() {
+  const box = $('mcp-list'); if (!box) return;
+  box.innerHTML = '';
+  const list = settings.mcpServers || [];
+  if (!list.length) { box.innerHTML = '<div class="hint">Belum ada server MCP. Tambahkan server stdio di bawah (mis. server MCP Node/Python lokal).</div>'; return; }
+  list.forEach((srv) => {
+    const st = mcpStatus[srv.id] || { connected: false, tools: [], error: '' };
+    const el = document.createElement('div');
+    el.className = 'mcp-item';
+    const statusHtml = st.connected
+      ? '<span class="mcp-ok">Terhubung — ' + st.tools.length + ' tool: ' + escapeHtml(st.tools.map((t) => t.name).join(', ') || '(tidak ada)') + '</span>'
+      : (st.error ? '<span class="mcp-err">Error: ' + escapeHtml(st.error) + '</span>' : '<span class="hint">Belum terhubung.</span>');
+    el.innerHTML = '<div class="n">' + escapeHtml(srv.name || srv.id) + ' <span class="mid">' + escapeHtml(srv.command + ' ' + (srv.args || []).join(' ')) + '</span></div>'
+      + '<div>' + statusHtml + '</div>'
+      + '<div class="row" style="padding:4px 0"><button data-act="connect">' + (st.connected ? 'Reconnect' : 'Connect') + '</button><button data-act="disconnect">Disconnect</button><button data-act="remove">Hapus</button></div>';
+    el.querySelector('[data-act="connect"]').onclick = () => mcpConnectServer(srv);
+    el.querySelector('[data-act="disconnect"]').onclick = () => mcpDisconnectServer(srv.id);
+    el.querySelector('[data-act="remove"]').onclick = async () => {
+      await mcpDisconnectServer(srv.id);
+      settings.mcpServers = (settings.mcpServers || []).filter((x) => x.id !== srv.id);
+      delete mcpStatus[srv.id];
+      saveSettings(); renderMcpList();
+    };
+    box.appendChild(el);
+  });
+}
+async function addMcpServer() {
+  const name = ($('mcp-name').value || '').trim();
+  const command = ($('mcp-command').value || '').trim();
+  const argsText = ($('mcp-args').value || '').trim();
+  const envText = ($('mcp-env').value || '').trim();
+  if (!command) { $('mcp-status').textContent = 'Isi dulu Command server MCP (mis. node).'; return; }
+  const args = argsText ? argsText.split(/\s+/) : [];
+  const env = {};
+  envText.split('\n').forEach((ln) => {
+    const line = ln.trim(); if (!line) return;
+    const eq = line.indexOf('=');
+    if (eq > 0) env[line.slice(0, eq).trim()] = line.slice(eq + 1);
+  });
+  const srv = { id: 'mcp-' + Date.now(), name: name || command, transport: 'stdio', command, args, env };
+  settings.mcpServers.push(srv);
+  saveSettings();
+  $('mcp-name').value = ''; $('mcp-command').value = ''; $('mcp-args').value = ''; $('mcp-env').value = '';
+  $('mcp-status').textContent = 'Server ditambahkan — menghubungkan…';
+  renderMcpList();
+  await mcpConnectServer(srv);
+  $('mcp-status').textContent = (mcpStatus[srv.id] && mcpStatus[srv.id].connected) ? 'Terhubung.' : 'Gagal connect — lihat status di daftar.';
+}
+
+// ---------- Auto-apply perubahan AI v2.8 ----------
+// Saat ON (default): blok kode terbesar dari jawaban AI langsung ditulis
+// ke file aktif (jalur tulis yang sama dengan Apply/Ctrl+S), lalu editor
+// menampilkan diff inline: baris ditambah = hijau, baris dihapus = garis
+// merah di gutter + hover berisi teks yang dihapus. Bar kecil di atas
+// editor: "AI mengubah <file> — Urungkan / Lihat diff".
+// Pengaman: (1) hanya file di DALAM folder project; (2) hanya kalau prompt
+// user bermaksud mengubah kode (kata kerja ubah/perbaiki/buat/...) —
+// pertanyaan biasa (apa/kenapa/jelaskan) tidak pernah auto-apply;
+// (3) snapshot diambil dulu (File History) + tombol Urungkan mengembalikan
+// isi file persis seperti sebelum edit; (4) setiap auto-apply dicatat di
+// Output (+n/−n baris). Saat OFF: perilaku lama (Apply + preview diff).
+const AUTO_APPLY_INTENT = /(ubah|perbaiki|benerin|betulin|tambah|tambahin|hapus|ganti|refactor|buat|buatkan|implement|update|edit|perbarui|tulis|tuliskan|selesaikan|rapikan|optimalkan|koreksi|fix|tambah|hapus)/i;
+let lastAutoApply = null; // {tabId, path, original, modified, addedLines, removedLines, decorationIds}
+let autoApplyDecorationIds = [];
+function isPathInProject(p) {
+  if (!rootFolder || !p) return false;
+  const norm = (x) => x.replace(/\\/g, '/').replace(/\/+$/, '');
+  const r = norm(rootFolder), f = norm(p);
+  return f === r || f.startsWith(r + '/');
+}
+function computeAutoApplyDiff(original, modified) {
+  const rows = computeLineDiff(original, modified);
+  const addedLines = []; const removedLines = [];
+  let nl = 0;
+  rows.forEach((r) => {
+    if (r.type === ' ') nl++;
+    else if (r.type === '+') { nl++; addedLines.push(nl); }
+    else if (r.type === '-') removedLines.push({ afterLine: nl, text: r.text });
+  });
+  return { addedLines, removedLines };
+}
+function clearAutoApplyDecorations() {
+  if (editor && autoApplyDecorationIds.length) {
+    try { editor.deltaDecorations(autoApplyDecorationIds, []); } catch (e) {}
+  }
+  autoApplyDecorationIds = [];
+  if (lastAutoApply) lastAutoApply.decorationIds = [];
+}
+function applyAutoApplyDecorations() {
+  clearAutoApplyDecorations();
+  if (!editor || typeof monaco === 'undefined' || !monacoReady || !lastAutoApply) return;
+  try {
+    const decs = [];
+    const lineCount = editor.getModel ? editor.getModel().getLineCount() : 1;
+    lastAutoApply.addedLines.forEach((ln) => {
+      decs.push({ range: new monaco.Range(ln, 1, ln, 1), options: { isWholeLine: true, className: 'ai-diff-add', linesDecorationsClassName: 'ai-diff-add-gutter', hoverMessage: { value: 'Baris ditambah oleh AI (auto-apply)' } } });
+    });
+    lastAutoApply.removedLines.forEach((r) => {
+      const ln = Math.max(1, Math.min(r.afterLine || 1, lineCount));
+      decs.push({ range: new monaco.Range(ln, 1, ln, 1), options: { linesDecorationsClassName: 'ai-diff-del-gutter', hoverMessage: { value: 'Baris dihapus oleh AI:\n' + r.text } } });
+    });
+    autoApplyDecorationIds = editor.deltaDecorations([], decs) || [];
+    lastAutoApply.decorationIds = autoApplyDecorationIds;
+  } catch (e) { /* dekorasi gagal = tampilan saja, file tetap berubah */ }
+}
+function showAutoApplyBar(tb, added, removed) {
+  const bar = $('ai-autoapply-bar'); if (!bar) return;
+  $('ai-autoapply-text').textContent = 'AI mengubah ' + tb.name + ' — +' + added + ' / −' + removed + ' baris (auto-apply).';
+  bar.classList.remove('hidden');
+}
+function hideAutoApplyBar(clearDecs) {
+  const bar = $('ai-autoapply-bar'); if (bar) bar.classList.add('hidden');
+  if (clearDecs) clearAutoApplyDecorations();
+}
+function setAutoApply(v) {
+  settings.autoApplyAi = !!v;
+  saveSettings();
+  const a = $('ai-autoapply'); if (a) a.checked = !!v;
+  const b = $('set-autoapply'); if (b) b.checked = !!v;
+}
+async function tryAutoApplyAi(answer, promptText) {
+  const tb = activeTab();
+  if (!tb || !tb.path || tb.preview) return null;
+  if (!isPathInProject(tb.path)) { logOutput('AI Auto-apply dilewati: ' + tb.name + ' di luar folder project.'); return null; }
+  if (!AUTO_APPLY_INTENT.test(promptText || '')) return null;
+  const blocks = [...(answer || '').matchAll(/```(?:(\w+)\n)?([\s\S]*?)```/g)].map((m) => ({ lang: (m[1] || '').toLowerCase(), code: m[2] }));
+  if (!blocks.length) return null;
+  const cands = blocks.filter((b) => !b.lang || b.lang === tb.language
+    || (tb.language === 'javascript' && (b.lang === 'js' || b.lang === 'jsx'))
+    || (tb.language === 'typescript' && (b.lang === 'ts' || b.lang === 'tsx')));
+  const pick = (cands.length ? cands : blocks).sort((a, b) => b.code.length - a.code.length)[0];
+  const code = pick.code.replace(/^\n+/, '').replace(/\s+$/, '') + '\n';
+  if (!code.trim()) return null;
+  const original = (editor && editor.getModel) ? editor.getModel().getValue() : (tb.draft != null ? tb.draft : tb.content);
+  const pos = (editor && editor.getPosition) ? editor.getPosition() : { lineNumber: 1, column: 1 };
+  let offset = original.length;
+  try { offset = editor.getModel().getOffsetAt(pos); } catch (e) {}
+  // Sama seperti tombol Apply: blok disisipkan di posisi kursor.
+  const modified = original.slice(0, offset) + code + original.slice(offset);
+  if (modified === original) return null;
+  takeSnapshot(tb, 'Auto-apply AI');
+  clearAutoApplyDecorations();
+  if (editor && editor.getModel) editor.getModel().setValue(modified);
+  tb.draft = modified;
+  await saveActiveTab(true);
+  const diff = computeAutoApplyDiff(original, modified);
+  lastAutoApply = { tabId: tb.id, path: tb.path, original, modified, addedLines: diff.addedLines, removedLines: diff.removedLines, decorationIds: [] };
+  applyAutoApplyDecorations();
+  showAutoApplyBar(tb, diff.addedLines.length, diff.removedLines.length);
+  logOutput('AI Auto-apply: ' + tb.name + ' +' + diff.addedLines.length + ' / −' + diff.removedLines.length + ' baris (ditulis ke disk).');
+  return lastAutoApply;
+}
+async function undoAutoApply() {
+  if (!lastAutoApply) return false;
+  const tb = tabs.find((x) => x.id === lastAutoApply.tabId) || activeTab();
+  if (!tb || tb.path !== lastAutoApply.path) { lastAutoApply = null; hideAutoApplyBar(true); return false; }
+  const original = lastAutoApply.original;
+  if (editor && editor.getModel && tb.id === activeTabId) editor.getModel().setValue(original);
+  tb.draft = original;
+  await saveActiveTab(true);
+  clearAutoApplyDecorations();
+  lastAutoApply = null;
+  hideAutoApplyBar(false);
+  renderTabs(); renderStatus();
+  logOutput('AI Auto-apply diurungkan: ' + tb.name + ' dikembalikan.');
+  return true;
+}
+function showAutoApplyDiff() {
+  if (!lastAutoApply) return;
+  const tb = tabs.find((x) => x.id === lastAutoApply.tabId) || activeTab();
+  if (!tb) return;
+  $('ai-diff-filename').textContent = tb.name + ' (auto-apply)';
+  const sel = $('ai-diff-block');
+  sel.innerHTML = '';
+  const o = document.createElement('option'); o.value = '0'; o.textContent = 'Perubahan AI (auto-apply)'; sel.appendChild(o);
+  aiDiffState = { tab: tb, blocks: [{ label: 'Perubahan AI (auto-apply)', code: lastAutoApply.modified }], original: lastAutoApply.original, modified: lastAutoApply.modified };
+  const rows = computeLineDiff(lastAutoApply.original, lastAutoApply.modified).slice(0, 2000);
+  $('ai-diff-editor').innerHTML = '<div id="diff-body">' + rows.map((r) => '<div class="diff-line ' + (r.type === '+' ? 'add' : r.type === '-' ? 'del' : 'ctx') + '">' + escapeHtml(r.type + ' ' + r.text) + '</div>').join('') + '</div>';
+  $('ai-diff-modal').classList.remove('hidden');
+}
 async function sendAi() {
   if (aiBusy) return;
   const input = $('ai-input'); const qRaw = input.value.trim(); if (!qRaw) return;
@@ -2673,7 +3459,8 @@ async function sendAi() {
       if (!agentOn) break;
       const reads = parseReadBlocks(answer);
       const runs = parseRunBlocks(answer);
-      if (!reads.length && !runs.length) break;
+      const mcps = parseMcpBlocks(answer);
+      if (!reads.length && !runs.length && !mcps.length) break;
       rounds++;
       if (rounds > AGENT_MAX_ROUNDS) { logOutput('AI Agent: batas ' + AGENT_MAX_ROUNDS + ' ronde agent tercapai.'); break; }
       // Baca file yang diminta (maks 5 per ronde), kirim isinya kembali.
@@ -2730,10 +3517,36 @@ async function sendAi() {
           runMsgs.push('Perintah "' + cmd + '" gagal: ' + res.error);
         }
       }
+      // v2.8: [MCP: server.tool {...}] — tool MCP SELALU minta izin dulu
+      // (seperti RUN confirm), karena tool bisa membaca/mengubah file atau
+      // memanggil layanan luar. Hasil tools/call dikirim balik ke AI.
+      const mcpMsgs = [];
+      let mn = 0;
+      for (const m of mcps) {
+        if (mn >= AGENT_RUN_MAX_PER_ROUND) break;
+        mn++;
+        const label = 'MCP ' + m.server + '.' + m.tool + ' ' + JSON.stringify(m.args);
+        setThinkingLabel('Menunggu izin MCP: ' + m.server + '.' + m.tool);
+        const allowed = await confirmAgentRun(label, 'confirm');
+        if (!allowed) {
+          mcpMsgs.push('Tool MCP "' + m.server + '.' + m.tool + '" DITOLAK oleh user — tidak dijalankan. Lanjutkan dengan cara lain, jangan meminta tool yang sama lagi.');
+          logOutput('AI Agent: tool MCP ditolak user — ' + m.server + '.' + m.tool);
+          continue;
+        }
+        setThinkingLabel('Menjalankan MCP: ' + m.server + '.' + m.tool + '...');
+        logOutput('AI Agent: memanggil tool MCP "' + m.server + '.' + m.tool + '".');
+        try {
+          const res = await mcpCallTool(m.server, m.tool, m.args);
+          mcpMsgs.push('Hasil tool MCP "' + m.server + '.' + m.tool + '":\n```\n' + mcpResultToText(res) + '\n```');
+        } catch (e) {
+          mcpMsgs.push('Tool MCP "' + m.server + '.' + m.tool + '" gagal: ' + e);
+        }
+      }
       if (gen !== aiGen) return;
       const followParts = [];
       if (fileMsgs.length) followParts.push(fileMsgs.join('\n\n'));
       if (runMsgs.length) followParts.push('Hasil perintah terminal:\n' + runMsgs.join('\n\n'));
+      if (mcpMsgs.length) followParts.push('Hasil tool MCP:\n' + mcpMsgs.join('\n\n'));
       apiMessages.push({ role: 'assistant', content: answer }, { role: 'user', content: followParts.join('\n\n') });
     }
     // Blok [READ: ...] / [RUN: ...] adalah protokol internal — jangan tampilkan ke user.
@@ -2742,6 +3555,12 @@ async function sendAi() {
     hideThinking();
     chatHistory.push({ role: 'assistant', content: finalAnswer }); trimChatHistory();
     lastAiAnswer = finalAnswer;
+    // v2.8: Auto-apply — perubahan kode langsung ditulis ke file target
+    // tanpa klik Apply (default ON; matikan di panel AI / Settings).
+    if (settings.autoApplyAi !== false) {
+      try { await tryAutoApplyAi(finalAnswer, qRaw); }
+      catch (e) { logOutput('AI Auto-apply gagal: ' + e); }
+    }
     await typeAiAnswer(finalAnswer);
     logOutput('AI: jawaban diterima (' + finalAnswer.length + ' karakter, model ' + modelName(settings.model) + (rounds ? ', ' + rounds + ' ronde agent' : '') + ')');
     saveCurrentChat();
@@ -3895,6 +4714,11 @@ $('scm-message').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (
 $('btn-run-file').onclick = runActiveFile;
 let ovsxSearchTimer = null;
 $('ext-search').addEventListener('input', (e) => { clearTimeout(ovsxSearchTimer); ovsxSearchTimer = setTimeout(() => searchOvsx(e.target.value), 400); });
+$('btn-mcp-add').onclick = addMcpServer;
+$('ai-autoapply').onchange = (e) => setAutoApply(e.target.checked);
+$('btn-aa-undo').onclick = () => undoAutoApply();
+$('btn-aa-diff').onclick = () => showAutoApplyDiff();
+$('btn-aa-close').onclick = () => hideAutoApplyBar(true);
 $('btn-ai-apply').onclick = () => openAiDiffModal();
 $('btn-ai-diff-accept').onclick = acceptAiDiff;
 $('btn-ai-diff-reject').onclick = closeAiDiffModal;
@@ -3937,6 +4761,32 @@ function inTerminalTarget(e) { return !!(e.target && e.target.closest && e.targe
 function edAction(id) { if (editor) { const a = editor.getAction(id); if (a) a.run(); } }
 document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
+  // v2.8: keyboard modal Recent Projects (Ctrl+R) — ArrowUp/Down + Enter + Esc.
+  if (!$('recent-modal').classList.contains('hidden')) {
+    if (e.key === 'Escape') { e.preventDefault(); closeRecentProjects(); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const list = $('recent-list'); const items = list._items || [];
+      if (!items.length) return;
+      let s = (list._sel == null ? 0 : list._sel) + (e.key === 'ArrowDown' ? 1 : -1);
+      s = (s + items.length) % items.length;
+      list._sel = s;
+      [...list.children].forEach((c, i) => c.classList.toggle('sel', i === s));
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const list = $('recent-list'); const items = list._items || [];
+      const sel = items[(list._sel == null ? 0 : list._sel)];
+      if (sel) { closeRecentProjects(); setRootFolder(sel); }
+      return;
+    }
+  }
+  // v2.8 (#5): F2 Rename — hanya saat fokus di sidebar Explorer.
+  if (e.key === 'F2') {
+    const inSidebar = e.target && e.target.closest && e.target.closest('#sidebar');
+    if (inSidebar && selectedTreeEntry) { e.preventDefault(); startTreeRename(selectedTreeEntry); return; }
+  }
   if (ctrlK && (e.key === 't' || e.key === 'T')) { e.preventDefault(); ctrlK = false; openPalette('Color Theme'); return; }
   if (ctrlK && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); ctrlK = false; openFolderFlow(); return; }
   if (ctrlK && (e.key === 's' || e.key === 'S')) { e.preventDefault(); ctrlK = false; if (e.ctrlKey) openShortcutsModal(); else saveAllTabs(); return; }
@@ -3961,8 +4811,8 @@ document.addEventListener('keydown', (e) => {
   else if (mod && e.shiftKey && (e.key === 'U' || e.key === 'u')) { e.preventDefault(); const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('output'); }
   else if (mod && e.shiftKey && (e.key === 'Y' || e.key === 'y')) { e.preventDefault(); const p = $('bottom-panel'); if (p.classList.contains('hidden')) p.classList.remove('hidden'); showBottomTab('debug'); }
   else if (mod && e.shiftKey && (e.key === 'B' || e.key === 'b')) { e.preventDefault(); runActiveFile(); }
-  else if (mod && e.shiftKey && e.key === '`') { e.preventDefault(); newTerminal(); }
-  else if (mod && e.shiftKey && e.key === '5') { e.preventDefault(); splitTerminalAction(); }
+  else if (mod && e.shiftKey && (e.code === 'Backquote' || e.key === '`' || e.key === '~')) { e.preventDefault(); newTerminal(); }
+  else if (mod && e.shiftKey && (e.code === 'Digit5' || e.key === '5' || e.key === '%')) { e.preventDefault(); splitTerminalAction(); }
   else if (mod && e.shiftKey && (e.key === 'K' || e.key === 'k')) { e.preventDefault(); edAction('editor.action.deleteLines'); }
   else if (mod && e.shiftKey && e.altKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); formatDocument(); }
   else if (mod && e.shiftKey && e.altKey && (e.key === 'A' || e.key === 'a')) { e.preventDefault(); toggleBlockComment(); }
@@ -3996,14 +4846,14 @@ document.addEventListener('keydown', (e) => {
   else if (mod && (e.key === 'h' || e.key === 'H')) { e.preventDefault(); if (editor) { const a = editor.getAction('editor.action.startFindReplaceAction'); if (a) a.run(); } }
   else if (mod && e.key === '\\') { e.preventDefault(); toggleSplit(); }
   else if (mod && e.key === ',') { e.preventDefault(); showPanel('settings'); }
-  else if (e.key === '`' && e.ctrlKey) { e.preventDefault(); toggleTerminal(); }
+  else if (e.ctrlKey && (e.code === 'Backquote' || e.key === '`')) { e.preventDefault(); toggleTerminal(); }
 });
 
 // ---------- Init ----------
 // v2.6.1 (BUG 1): seluruh init dibungkus try/catch — kalau ada yang
 // throw saat startup, tampilkan overlay error (bukan layar putih diam).
 // Flag __LUMINA_BOOTED__ dimatikan oleh boot-watchdog di index.html.
-const APP_VERSION = '2.7.1.12.2026';
+const APP_VERSION = '2.8.12.2026';
 try {
 document.documentElement.dataset.theme = settings.theme;
 $('welcome-version').textContent = APP_VERSION;
@@ -4023,6 +4873,8 @@ updateAiGreeting();
 wireAiDrop();
 wireOsDragDrop();
 updateDiscordPresence();
+// v2.8: hubungkan lagi server MCP yang tersimpan (stdio) saat startup.
+(settings.mcpServers || []).forEach((srv) => mcpConnectServer(srv));
 // v2.7.1: coba sambung ulang Discord tiap 60 detik kalau RPC nyala tapi
 // Discord baru saja dibuka setelah LuminaCode (dedupe di Rust: connect
 // di-throttle 10 detik, jadi interval ini murah).
@@ -4069,7 +4921,7 @@ window.__lcTest = {
   openQuickFile, closeQuickFile, renderQuickOpenList,
   get workspaceFiles() { return workspaceFiles; },
   // v2.6.1: export untuk tes hotfix.
-  fileIconSvg, applyAiWidth, restoreAiWidth,
+  fileIconSvg, folderIconSvg, applyAiWidth, restoreAiWidth,
   createTerminal, killTerminal,
   get terminalsList() { return terminals; },
   startLivePreview, stopLivePreview,
@@ -4089,6 +4941,26 @@ window.__lcTest = {
   ensureWorkspaceScan, updateMentionPopup,
   get workspaceFolders() { return workspaceFolders; },
   get rootFolder() { return rootFolder; },
+  // v2.8: export untuk tes.
+  openRecentProjects, closeRecentProjects,
+  getCompletionSuggestions(lang, word) {
+    const provider = makeCompletionProvider();
+    const model = { getWordUntilPosition: () => ({ startColumn: 1, endColumn: word.length + 1, word }), getLanguageId: () => lang };
+    const res = provider.provideCompletionItems(model, { lineNumber: 1, column: word.length + 1 });
+    return (res && res.suggestions || []).map((sg) => sg.label);
+  },
+  intelliEditorOptions,
+  get selectedTreeEntry() { return selectedTreeEntry; },
+  get explorerClipboard() { return explorerClipboard; },
+  get lastCopiedText() { return lastCopiedText; },
+  joinPath, refreshTree, movePathTo, moveTabToFolder, handleTreeDrop,
+  explorerContextMenu, openFileToSide, copyText, pasteExplorerClipboard, deleteExplorerPath,
+  startTreeRename, showInlineTreeInput, createNewFileOnDisk, createNewFolder,
+  mcpConnectServer, mcpDisconnectServer, mcpCallTool, parseMcpBlocks, stripMcpBlocks, mcpResultToText, renderMcpList, addMcpServer,
+  get mcpStatus() { return mcpStatus; },
+  setTestMcpServers(list) { settings.mcpServers = list; saveSettings(); },
+  tryAutoApplyAi, undoAutoApply, showAutoApplyDiff, isPathInProject, setAutoApply,
+  get lastAutoApply() { return lastAutoApply; },
   get chatHistory() { return chatHistory; },
   // v2.7.1: export untuk tes Drag & Drop OS + Discord RPC.
   handleOsDrop, osDropEnter, osDropLeave, showOsDropOverlay, hideOsDropOverlay,

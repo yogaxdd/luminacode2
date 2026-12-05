@@ -43,6 +43,13 @@ let aiChatScript = [];   // v2.7: jawaban AI yang di-script per tes (ai_chat)
 let lastAiChatMessages = null; // v2.7: pesan terakhir yang dikirim ke ai_chat
 let failTermStart = false; // v2.7: kalau true, term_start melempar (tes regresi)
 let discordCalls = []; // v2.7.1: argumen discord_rpc_update per pemanggilan
+const writes = {}; // v2.8: isi terakhir write_text_file per path
+const moveCalls = []; // v2.8: {from, to} move_path
+const copyCalls = []; // v2.8: {from, to} copy_path
+const deleteCalls = []; // v2.8: path delete_path
+const revealCalls = []; // v2.8: path reveal_in_explorer
+const mcpCalls = []; // v2.8: {serverId, tool, arguments} mcp_call
+const mcpDisconnectCalls = []; // v2.8: serverId mcp_disconnect
 window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
@@ -62,7 +69,7 @@ window.__TAURI__ = {
         return r;
       }
       if (cmd === 'read_text_file') return 'class ReconScanner:\n    pass\n';
-      if (cmd === 'write_text_file') return undefined;
+      if (cmd === 'write_text_file') { writes[args.path] = args.content; return undefined; }
       if (cmd === 'pick_save') return null;
       // v2.7.1: klasifikasi path untuk drag & drop OS + Discord RPC.
       if (cmd === 'stat_path') {
@@ -91,6 +98,24 @@ window.__TAURI__ = {
         ];
         return [];
       }
+      // v2.8: operasi file Explorer + MCP (mock).
+      if (cmd === 'move_path') { moveCalls.push({ from: args.from, to: args.to }); return args.to; }
+      if (cmd === 'copy_path') { copyCalls.push({ from: args.from, to: args.to }); return args.to; }
+      if (cmd === 'delete_path') { deleteCalls.push(args.path); return undefined; }
+      if (cmd === 'reveal_in_explorer') { revealCalls.push(args.path); return undefined; }
+      if (cmd === 'mcp_connect') {
+        const srv = args.server || {};
+        if (srv.command === 'gagal') throw new Error('spawn gagal ENOENT');
+        return { server_id: srv.id, tools: [{ name: 'echo', description: 'Mengembalikan teks.', inputSchema: {} }, { name: 'add', description: 'Menjumlahkan.', inputSchema: {} }] };
+      }
+      if (cmd === 'mcp_call') {
+        mcpCalls.push({ serverId: args.serverId, tool: args.tool, arguments: args.arguments || {} });
+        if (args.tool === 'echo') return { content: [{ type: 'text', text: String((args.arguments || {}).text || '') }] };
+        if (args.tool === 'add') return { content: [{ type: 'text', text: String(Number((args.arguments || {}).a || 0) + Number((args.arguments || {}).b || 0)) }] };
+        return { content: [{ type: 'text', text: '' }] };
+      }
+      if (cmd === 'mcp_disconnect') { mcpDisconnectCalls.push(args.serverId); return undefined; }
+      if (cmd === 'mcp_status') return { connected: false, tools: [] };
       throw new Error('invoke tak dikenal di tes: ' + cmd);
     },
   },
@@ -126,6 +151,8 @@ const fakeEditor = {
   onDidChangeModelContent: () => ({ dispose: () => {} }),
   onDidChangeCursorPosition: () => ({ dispose: () => {} }),
   executeEdits: () => {},
+  deltaDecorations: (old, decs) => { fakeEditor._decs = decs; return decs.map((_, i) => 'dec' + i); },
+  _decs: [],
 };
 const fakeMonaco = {
   editor: {
@@ -135,7 +162,7 @@ const fakeMonaco = {
     createDiffEditor: () => ({ setModel: () => {}, getModel: () => null }),
     defineTheme: () => {}, setTheme: () => {},
   },
-  languages: { CompletionItemKind: { Snippet: 1, Function: 2 }, CompletionItemInsertTextRule: { InsertAsSnippet: 4 }, registerCompletionItemProvider: () => ({ dispose: () => {} }), registerSignatureHelpProvider: () => ({ dispose: () => {} }) },
+  languages: { CompletionItemKind: { Snippet: 1, Function: 2, Keyword: 3 }, CompletionItemInsertTextRule: { InsertAsSnippet: 4 }, registerCompletionItemProvider: () => ({ dispose: () => {} }), registerSignatureHelpProvider: () => ({ dispose: () => {} }) },
   KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512 },
   KeyCode: { KeyS: 49, KeyW: 54, KeyL: 46, KeyD: 32, KeyF: 36, KeyH: 39, KeyA: 31 },
   Range: class {},
@@ -147,6 +174,8 @@ window.eval(fs.readFileSync(path.join(SRC, 'main.js'), 'utf8'));
 const T = window.__lcTest;
 assert.ok(T, '__lcTest hook ada');
 T.setMonacoMock(fakeEditor, fakeMonaco);
+// v2.8: default Discord dicatat saat load — tes berikutnya mengubah settings.
+const initialDiscord = { rpc: T.settings.discordRpc, clientId: T.settings.discordClientId };
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 let passed = 0;
@@ -155,7 +184,7 @@ async function test(name, fn) {
   catch (e) { console.error('  FAIL ' + name + '\n      ' + e.message); process.exitCode = 1; }
 }
 
-console.log('LuminaCode v2.7.1 — tes jsdom');
+console.log('LuminaCode v2.8 — tes jsdom');
 
 // 1) Markdown jawaban AI ke-render dengan marked asli
 await test('Markdown AI: **tebal** dan `kode` ke-render (marked asli)', async () => {
@@ -634,7 +663,249 @@ await test('v2.7.1 Discord ON: update presence "Editing main.py" + "di test"', a
   T.setTestDiscord(false, '');
 });
 
-console.log(`\n${passed} tes lolos${process.exitCode ? ' (ADA YANG GAGAL)' : ''}`);
+// ---------- v2.8 ----------
+
+// 36) Recent Projects: ikon 16px + baris nama/path + ArrowDown/Enter
+await test('v2.8 Recent modal: ikon folder 16px, baris nama + path, ArrowDown + Enter buka project', async () => {
+  assert.ok(T.folderIconSvg().includes('width="16"') && T.folderIconSvg().includes('height="16"'), 'ikon folder recent masih tanpa ukuran: ' + T.folderIconSvg());
+  window.localStorage.setItem('luminacode.recentFolders.v1', JSON.stringify(['/tmp/test', '/tmp/dropfolder']));
+  T.openRecentProjects();
+  const list = document.getElementById('recent-list');
+  assert.strictEqual(list.children.length, 2, 'baris recent bukan 2');
+  assert.ok(list.children[0].textContent.includes('test'), 'nama folder tidak tampil');
+  assert.ok(list.children[0].textContent.includes('/tmp/test'), 'path tidak tampil');
+  assert.ok(list.children[0].innerHTML.includes('width="16"'), 'ikon di baris recent raksasa (tanpa width 16)');
+  assert.ok(list.children[0].classList.contains('sel'), 'baris pertama tidak terpilih');
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  assert.strictEqual(list._sel, 1, 'ArrowDown tidak menggeser pilihan recent');
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await tick(150);
+  assert.strictEqual(T.rootFolder, '/tmp/dropfolder', 'Enter tidak membuka project terpilih: ' + T.rootFolder);
+  assert.ok(document.getElementById('recent-modal').classList.contains('hidden'), 'modal recent tidak tertutup');
+});
+
+// 37) IntelliSense: kata kunci + filter prefix + tabCompletion on
+await test('v2.8 IntelliSense: "fr" di Python menyarankan from; tabCompletion on; delay 10ms', async () => {
+  const sugs = T.getCompletionSuggestions('python', 'fr');
+  assert.ok(sugs.includes('from'), 'from tidak disarankan untuk "fr": ' + sugs.join(','));
+  assert.ok(!sugs.includes('while'), 'saran tidak terfilter prefix: ' + sugs.join(','));
+  assert.ok(T.getCompletionSuggestions('python', '').includes('print'), 'print hilang saat prefix kosong');
+  assert.ok(T.getCompletionSuggestions('javascript', 'imp').includes('import'), 'import JS hilang');
+  const opts = T.intelliEditorOptions();
+  assert.strictEqual(opts.tabCompletion, 'on', 'tabCompletion bukan on — Tab tetap tidak menerima saran');
+  assert.ok(opts.quickSuggestionsDelay <= 50, 'quickSuggestionsDelay terlalu lama: ' + opts.quickSuggestionsDelay);
+});
+
+// 38) New File inline tanpa prompt()
+await test('v2.8 New File inline: tanpa prompt(), input muncul di tree, Enter membuat file', async () => {
+  const origPrompt = window.prompt;
+  window.prompt = () => { throw new Error('prompt() dipakai saat buat file!'); };
+  try {
+    T.setTestRootFolder('/tmp/test');
+    await T.refreshTree();
+    await T.createNewFileOnDisk();
+    const input = document.querySelector('#tree .tree-inline-input input');
+    assert.ok(input, 'input inline tidak muncul di tree');
+    input.value = 'baru.py';
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await tick(150);
+    assert.strictEqual(writes['/tmp/test/baru.py'], '', 'write_text_file tidak dipanggil untuk baru.py: ' + JSON.stringify(Object.keys(writes)));
+    assert.ok(T.tabs.some((t) => t.path === '/tmp/test/baru.py'), 'tab baru.py tidak dibuka');
+  } finally { window.prompt = origPrompt; }
+});
+
+// 39) F2 Rename inline
+await test('v2.8 F2 Rename: input inline di tree, Enter me-rename + tab ikut pindah', async () => {
+  T.setTestRootFolder('/tmp/test');
+  await T.refreshTree();
+  const tab = T.openTestTab('README.md', 'hello\n');
+  tab.path = '/tmp/test/README.md';
+  const item = [...document.querySelectorAll('#tree .tree-item.file')].find((el) => el.title === '/tmp/test/README.md');
+  assert.ok(item, 'item README.md tidak ada di tree');
+  item.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  await tick(50);
+  assert.ok(T.selectedTreeEntry && T.selectedTreeEntry.path === '/tmp/test/README.md', 'klik tree tidak memilih file');
+  item.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+  const input = item.querySelector('.tree-rename-input');
+  assert.ok(input, 'input rename F2 tidak muncul');
+  assert.strictEqual(input.value, 'README.md');
+  input.value = 'README2.md';
+  input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await tick(150);
+  assert.ok(moveCalls.some((c) => c.from === '/tmp/test/README.md' && c.to === '/tmp/test/README2.md'), 'move_path tidak dipanggil: ' + JSON.stringify(moveCalls));
+  assert.ok(T.tabs.some((t) => t.path === '/tmp/test/README2.md'), 'tab tidak ikut pindah path setelah rename');
+});
+
+// 40) Context menu Explorer lengkap
+await test('v2.8 Context menu Explorer: lengkap (Open to the Side, Reveal, Terminal, Cut/Copy/Paste, Copy Path, Rename, Delete, Add to AI Chat)', async () => {
+  T.setTestRootFolder('/tmp/test');
+  await T.refreshTree();
+  const item = [...document.querySelectorAll('#tree .tree-item.file')].find((el) => el.title === '/tmp/test/README.md');
+  assert.ok(item, 'item README.md tidak ada di tree');
+  item.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, clientX: 50, clientY: 50 }));
+  const menu = document.getElementById('popup-menu');
+  assert.ok(!menu.classList.contains('hidden'), 'context menu tidak tampil');
+  const txt = menu.textContent;
+  ['Open to the Side', 'Reveal in File Explorer', 'Open in Integrated Terminal', 'Cut', 'Copy', 'Paste', 'Copy Path', 'Copy Relative Path', 'Rename', 'Delete', 'Add to AI Chat'].forEach((label) => {
+    assert.ok(txt.includes(label), 'menu tidak ada: ' + label);
+  });
+  const copyRow = [...menu.querySelectorAll('.menu-row')].find((r) => r.querySelector('span') && r.querySelector('span').textContent === 'Copy Path');
+  assert.ok(copyRow, 'baris Copy Path tidak ditemukan');
+  copyRow.click();
+  assert.strictEqual(T.lastCopiedText, '/tmp/test/README.md', 'Copy Path menyalin: ' + T.lastCopiedText);
+});
+
+// 41) Drag tab editor ke folder Explorer
+await test('v2.8 Drag tab ke folder: tab draggable + indikator drop + moveTabToFolder memindah file', async () => {
+  T.setTestRootFolder('/tmp/test');
+  await T.refreshTree();
+  const tab = T.openTestTab('app.py', 'print(1)\n');
+  tab.path = '/tmp/test/app.py';
+  const tabEl = [...document.querySelectorAll('#tabbar .tab')].find((el) => el.textContent.includes('app.py'));
+  assert.ok(tabEl, 'tab app.py tidak ada di tabbar');
+  assert.strictEqual(tabEl.draggable, true, 'tab tidak draggable');
+  const dirEl = [...document.querySelectorAll('#tree .tree-item.dir')].find((el) => el.title === '/tmp/test/src');
+  assert.ok(dirEl, 'folder src tidak ada di tree');
+  dirEl.dispatchEvent(new window.Event('dragover', { bubbles: true }));
+  assert.ok(dirEl.classList.contains('drop-target'), 'indikator drop tidak muncul di folder target');
+  moveCalls.length = 0;
+  await T.moveTabToFolder(tab.id, '/tmp/test/src');
+  assert.ok(moveCalls.some((c) => c.from === '/tmp/test/app.py' && c.to === '/tmp/test/src/app.py'), 'move_path tidak dipanggil untuk drag tab: ' + JSON.stringify(moveCalls));
+  assert.strictEqual(tab.path, '/tmp/test/src/app.py', 'tab.path tidak ter-update setelah pindah');
+});
+
+// 42) Ctrl+Shift+` (dan Ctrl+Shift+5) — e.key '~'/'%' + e.code
+await test('v2.8 Ctrl+Shift+`: shortcut membuat terminal baru (e.key "~" + e.code Backquote)', async () => {
+  const before = T.terminals.length;
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: '~', code: 'Backquote', ctrlKey: true, shiftKey: true, bubbles: true }));
+  await tick(200);
+  assert.ok(T.terminals.length > before, 'Ctrl+Shift+` tidak membuat terminal baru');
+  const btn = document.getElementById('btn-term-new');
+  assert.ok(btn.title.includes('Ctrl+Shift+`'), 'tooltip tombol terminal tidak menyebut Ctrl+Shift+`: ' + btn.title);
+  const beforeSplit = T.terminals.length;
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: '%', code: 'Digit5', ctrlKey: true, shiftKey: true, bubbles: true }));
+  await tick(200);
+  assert.ok(T.terminals.length > beforeSplit, 'Ctrl+Shift+5 tidak membuat split terminal');
+  const live = T.terminals.filter((x) => x.alive);
+  for (const t of live) await T.killTerminal(t.id);
+});
+
+// 43) Discord: default ON + Client ID bawaan
+await test('v2.8 Discord: default ON + Client ID bawaan 1578783680875466833', async () => {
+  assert.strictEqual(initialDiscord.rpc, true, 'discordRpc default bukan ON');
+  assert.strictEqual(initialDiscord.clientId, '1578783680875466833', 'Client ID default salah: ' + initialDiscord.clientId);
+  T.setTestDiscord(true, '1578783680875466833');
+  T.setTestRootFolder('/tmp/test');
+  discordCalls.length = 0;
+  T.openTestTab('main.py', 'print(1)');
+  await tick();
+  assert.ok(discordCalls.length >= 1, 'discord_rpc_update tidak dipanggil');
+  const last = discordCalls[discordCalls.length - 1];
+  assert.strictEqual(last.enabled, true);
+  assert.strictEqual(last.clientId, '1578783680875466833');
+  T.setTestDiscord(false, '');
+});
+
+// 44) MCP: parse blok + connect tools/list + agent loop tools/call
+await test('v2.8 MCP: parse [MCP:...] + connect (tools/list) + agent loop tools/call', async () => {
+  const blocks = T.parseMcpBlocks('Coba ini. [MCP: test.echo {"text": "halo"}] selesai.');
+  assert.strictEqual(blocks.length, 1, 'blok MCP tidak ter-parse');
+  assert.strictEqual(blocks[0].server, 'test');
+  assert.strictEqual(blocks[0].tool, 'echo');
+  assert.strictEqual(blocks[0].args.text, 'halo');
+  const nested = T.parseMcpBlocks('[MCP: srv.tool {"a": {"b": [1, 2]}}]');
+  assert.strictEqual(nested[0].args.a.b[1], 2, 'JSON bersarang gagal di-parse');
+  assert.ok(!T.stripMcpBlocks('x [MCP: test.echo {"text": "halo"}] y').includes('[MCP:'), 'stripMcpBlocks gagal');
+  T.setTestMcpServers([{ id: 'test', name: 'Test', command: 'node', args: ['server.mjs'], env: {} }]);
+  const st = await T.mcpConnectServer(T.settings.mcpServers[0]);
+  assert.ok(st.connected, 'mcp_connect mock gagal: ' + JSON.stringify(st));
+  assert.ok(st.tools.some((t) => t.name === 'echo') && st.tools.some((t) => t.name === 'add'), 'tools/list tidak berisi echo+add');
+  assert.ok(document.getElementById('mcp-list').textContent.includes('Terhubung'), 'status Terhubung tidak tampil di Settings');
+  T.setTestRootFolder('/tmp/test');
+  document.getElementById('ai-agent-mode').checked = true;
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  document.getElementById('ai-input').value = 'panggil tool echo';
+  mcpCalls.length = 0;
+  aiChatScript = [
+    'Saya panggil tool-nya. [MCP: test.echo {"text": "halo"}]',
+    'Echo berbunyi: halo.',
+  ];
+  const p = T.sendAi();
+  await tick(150);
+  const dlg = [...document.querySelectorAll('.agent-confirm')].pop();
+  assert.ok(dlg, 'dialog izin MCP tidak muncul');
+  assert.ok(dlg.textContent.includes('test.echo'), 'nama tool tidak tampil di dialog izin: ' + dlg.textContent.slice(0, 200));
+  dlg.querySelector('.agent-allow').click();
+  await p;
+  await tick(100);
+  assert.ok(mcpCalls.some((c) => c.serverId === 'test' && c.tool === 'echo' && c.arguments.text === 'halo'), 'mcp_call tidak dipanggil: ' + JSON.stringify(mcpCalls));
+  assert.ok(lastAiChatMessages.some((m) => m.content && m.content.includes('halo')), 'hasil tool tidak dikirim balik ke AI');
+  const last = T.chatHistory[T.chatHistory.length - 1];
+  assert.ok(last.content.includes('Echo berbunyi'), 'jawaban final salah: ' + last.content);
+  assert.ok(!last.content.includes('[MCP:'), 'blok MCP bocor ke jawaban final');
+  T.setTestRootFolder('');
+});
+
+// 45) MCP: server gagal connect -> status error, bukan crash
+await test('v2.8 MCP: server gagal connect -> status error di Settings, bukan crash', async () => {
+  T.setTestMcpServers([{ id: 'bad', name: 'Bad', command: 'gagal', args: [], env: {} }]);
+  const st = await T.mcpConnectServer(T.settings.mcpServers[0]);
+  assert.ok(!st.connected, 'server gagal malah connected');
+  assert.ok(st.error, 'error connect tidak tercatat');
+  assert.ok(document.getElementById('mcp-list').textContent.includes('Error'), 'status Error tidak tampil di Settings');
+  T.setTestMcpServers([]);
+  T.renderMcpList();
+});
+
+// 46) Auto-apply ON: tulis file + dekorasi hijau + Urungkan
+await test('v2.8 Auto-apply ON: perubahan AI langsung tertulis + dekorasi hijau + Urungkan mengembalikan', async () => {
+  T.setAutoApply(true);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('app.py', 'print(1)\n');
+  document.getElementById('ai-agent-mode').checked = true;
+  document.getElementById('ai-input').value = 'perbaiki fungsi ini';
+  aiChatScript = [
+    'Ini perbaikannya:\n```python\ndef hello():\n    print("halo")\n```\nSudah diperbaiki.',
+  ];
+  await T.sendAi();
+  await tick(100);
+  assert.ok((writes['/tmp/app.py'] || '').includes('def hello'), 'auto-apply tidak menulis ke file: ' + JSON.stringify(writes['/tmp/app.py']));
+  const bar = document.getElementById('ai-autoapply-bar');
+  assert.ok(!bar.classList.contains('hidden'), 'bar auto-apply tidak tampil');
+  assert.ok(bar.textContent.includes('app.py'), 'bar tidak menyebut file: ' + bar.textContent);
+  assert.ok((fakeEditor._decs || []).some((d) => d.options && d.options.className === 'ai-diff-add'), 'dekorasi hijau tidak diterapkan');
+  assert.ok(T.lastAutoApply, 'lastAutoApply kosong');
+  assert.ok(document.getElementById('output-log').textContent.includes('Auto-apply'), 'auto-apply tidak dicatat di Output');
+  const ok = await T.undoAutoApply();
+  assert.ok(ok, 'undoAutoApply gagal');
+  assert.strictEqual(writes['/tmp/app.py'], 'print(1)\n', 'Urungkan tidak mengembalikan isi file: ' + JSON.stringify(writes['/tmp/app.py']));
+  assert.ok(bar.classList.contains('hidden'), 'bar tidak hilang setelah Urungkan');
+  assert.strictEqual(T.lastAutoApply, null, 'lastAutoApply tidak di-reset');
+  T.setTestRootFolder('');
+});
+
+// 47) Auto-apply OFF: menunggu Apply, file tidak ditulis
+await test('v2.8 Auto-apply OFF: perubahan menunggu Apply (tidak ditulis), tombol Apply aktif', async () => {
+  T.setAutoApply(false);
+  T.setTestRootFolder('/tmp');
+  T.settings.baseUrl = 'https://9router.test/v1';
+  T.settings.model = 'cx/gpt-6-sol';
+  T.openTestTab('app2.py', 'x = 1\n');
+  document.getElementById('ai-input').value = 'perbaiki ini';
+  aiChatScript = ['Ganti nilainya:\n```python\nx = 2\n```\n'];
+  await T.sendAi();
+  await tick(100);
+  assert.strictEqual(writes['/tmp/app2.py'], undefined, 'file tertulis padahal auto-apply OFF');
+  assert.strictEqual(document.getElementById('btn-ai-apply').disabled, false, 'tombol Apply tidak aktif saat auto-apply OFF');
+  assert.ok(!T.lastAutoApply || T.lastAutoApply.path !== '/tmp/app2.py', 'auto-apply jalan padahal OFF');
+  T.setAutoApply(true);
+  T.setTestRootFolder('');
+});
+
+console.log(`\\n${passed} tes lolos${process.exitCode ? ' (ADA YANG GAGAL)' : ''}`);
 // main.js memasang setInterval (retry Discord RPC 60 dtk) — tanpa ini
 // proses Node tidak pernah keluar sendiri setelah tes selesai.
 await new Promise((r) => setTimeout(r, 50));
